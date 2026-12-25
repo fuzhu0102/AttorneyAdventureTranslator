@@ -1,0 +1,62 @@
+"""Prepare the Windows version resource and notices for the release build."""
+
+from importlib.metadata import distribution
+from pathlib import Path
+import shutil
+import sys
+
+from src.version import APP_VERSION
+
+
+ROOT = Path(__file__).resolve().parent
+BUILD = ROOT / "build"
+PACKAGES = (
+    "PySide6-Essentials", "shiboken6", "tree-sitter", "tree-sitter-javascript",
+    "PyJWT", "cryptography", "cffi", "pycparser",
+)
+
+
+def write_version_resource():
+    number = (*map(int, APP_VERSION.split(".")), 0)
+    (BUILD / "version-info.txt").write_text(f"""VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers={number}, prodvers={number}, mask=0x3f, flags=0x0,
+        OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+    kids=[
+        StringFileInfo([StringTable('040904B0', [
+            StringStruct('FileDescription', 'Attorney Adventure Translator'),
+            StringStruct('FileVersion', '{APP_VERSION}'),
+            StringStruct('OriginalFilename', 'AttorneyAdventureTranslator.exe'),
+            StringStruct('ProductName', 'Attorney Adventure Translator'),
+            StringStruct('ProductVersion', '{APP_VERSION}')
+        ])]),
+        VarFileInfo([VarStruct('Translation', [1033, 1200])])
+    ]
+)
+""", encoding="utf-8")
+
+
+def write_notices():
+    notices = BUILD / "notices"
+    notices.mkdir(exist_ok=True)
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copyfile(ROOT / name, notices / name)
+    python_license = Path(sys.base_prefix) / "LICENSE.txt"
+    if python_license.is_file():
+        shutil.copyfile(python_license, notices / "Python-LICENSE.txt")
+    for name in PACKAGES:
+        installed = distribution(name)
+        for path in installed.files or ():
+            if len(path.parts) < 2 or not path.parts[0].endswith(".dist-info"):
+                continue
+            relative = Path(*path.parts[1:])
+            if relative.parts[0] == "licenses" or relative.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")):
+                target = notices / name / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(installed.locate_file(path), target)
+
+
+if __name__ == "__main__":
+    BUILD.mkdir(exist_ok=True)
+    write_version_resource()
+    write_notices()

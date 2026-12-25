@@ -1,0 +1,529 @@
+from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from threading import Barrier, Event, Lock, Thread
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
+spec = importlib.util.spec_from_file_location("integration_backend_under_test", SRC / "backend.py")
+backend = importlib.util.module_from_spec(spec)
+with patch.dict(sys.modules, {"game": ModuleType("game")}):
+    spec.loader.exec_module(backend)
+
+
+@contextmanager
+def http_provider(respond, *, marker="待处理条目：", result_field="translations"):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompt = data["messages"][-1]["content"]
+            rows = json.loads(prompt.split(marker, 1)[1])
+            status, translations = respond(rows, self.headers.get("Authorization"))
+            content = json.dumps({result_field: translations}, ensure_ascii=False)
+            body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    try:
+        yield {"provider": "Custom", "model": "test-model", "api_key": "integration-test-key",
+               "base_url": f"http://127.0.0.1:{server.server_port}/v1", "retries": 0,
+               "timeout": 2, "batch_size": 1, "concurrency": 1}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class BackendTests(unittest.TestCase):
+    original = b"dummy original Electron bundle"
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.workspace = Path(temporary.name)
+        self.folder = self.workspace / "game"
+        self.archive = self.folder / "resources" / "app.asar"
+        self.archive.parent.mkdir(parents=True)
+        self.archive.write_bytes(self.original)
+        self.entries = [
+            {"id": "a", "key": "ui.a", "source": "Evidence {0}", "context": "Court", "placeholders": ["{0}"]},
+            {"id": "b", "key": "ui.b", "source": "Object", "context": "Court", "placeholders": []},
+            {"id": "c", "key": "ui.c", "source": "Witness", "context": "Court", "placeholders": []},
+        ]
+
+        def scan(folder):
+            path = Path(folder) / "resources" / "app.asar"
+            self.assertEqual(path.read_bytes(), self.original)
+            return SimpleNamespace(path=path, fingerprint=backend._sha(path), version="test", entries=self.entries)
+
+        def build(scan_result, translations, target, output):
+            self.assertEqual(scan_result.path.read_bytes(), self.original)
+            Path(output).write_text(json.dumps({"target": target, **translations}, ensure_ascii=False), encoding="utf-8")
+            return len(translations)
+
+        self.data = self.workspace / "private"
+        self.enterContext(patch.object(backend, "DATA", self.data))
+        self.enterContext(patch.object(backend, "game", SimpleNamespace(
+            scan=scan, build=build, review_groups=lambda scan, entries: [entries] if entries else [],
+        )))
+
+    def project(self):
+        return backend.Project(str(self.folder), "zh-CN")
+
+    def test_build_install_reopen_reinstall_and_restore(self):
+        project = self.project()
+        project.edit("a", "证物 {0}", True)
+        export = self.workspace / "localized.asar"
+        self.assertEqual(project.build(export), 1)
+        self.assertEqual(self.archive.read_bytes(), self.original)
+        self.assertEqual(project.install(), 1)
+        self.assertEqual(self.archive.read_bytes(), export.read_bytes())
+        self.assertTrue(project.installed)
+        self.assertEqual(project.scan.path.read_bytes(), self.original)
+
+        reopened = self.project()
+        self.assertTrue(reopened.by_id["a"]["locked"])
+        self.assertTrue(reopened.installed)
+        reopened.edit("b", "反对", False)
+        self.assertEqual(reopened.install(), 2)
+        self.assertIn("反对", self.archive.read_text(encoding="utf-8"))
+        reopened.restore()
+        self.assertEqual(self.archive.read_bytes(), self.original)
+        self.assertFalse(self.project().installed)
+
+    def test_interrupted_force_run_only_revisits_unfinished_entries(self):
+        project = self.project()
+        project.edit("a", "初译 {0}", False)
+        project.edit("b", "反对", False)
+        project.edit("c", "证人", True)
+        cancel = Event()
+        calls = []
+
+        def translate(batch, target, config, stop):
+            calls.extend(x["id"] for x in batch)
+            return {x["id"]: "更新" + x["source"] for x in batch}
+
+        config = {"batch_size": 1, "concurrency": 1}
+        with patch.object(backend.engine, "translate", translate):
+            project.translate(config, True, cancel, lambda done, *_: cancel.set() if done else None)
+            resumed = self.project()
+            self.assertEqual(resumed.unfinished_ids, {"b"})
+            cancel.clear()
+            resumed.translate(dict(config, only_ids=resumed.unfinished_ids), True, cancel, lambda *_: None)
+        self.assertEqual(calls, ["a", "b"])
+        self.assertFalse(self.project().unfinished_ids)
+
+    def test_locked_translation_export_import_and_validation(self):
+        project = self.project()
+        project.edit("a", "手工证物 {0}", True)
+        project.edit("b", "反对", False)
+        path = self.workspace / "memory.json"
+        project.export_memory(path)
+        exported = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(exported["language"], "zh-CN")
+        self.assertTrue(exported["entries"][0]["locked"])
+        exported["entries"][0]["translation"] = "不应覆盖 {0}"
+        exported["entries"][1].update(translation="异议", locked=True)
+        path.write_text(json.dumps(exported, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(project.import_memory(path), 1)
+        reopened = self.project()
+        self.assertEqual(reopened.by_id["a"]["translation"], "手工证物 {0}")
+        self.assertEqual(reopened.by_id["b"]["translation"], "异议")
+        self.assertTrue(reopened.by_id["b"]["locked"])
+        with self.assertRaisesRegex(ValueError, "占位符"):
+            reopened.edit("a", "缺少变量", True)
+
+    def test_duplicated_placeholders_use_source_occurrence_counts(self):
+        self.entries[0]["source"] = "Evidence {0} contradicts statement {0}"
+        project = self.project()
+        project.edit("a", "证物 {0} 与证词 {0} 矛盾", False)
+        with self.assertRaisesRegex(ValueError, "占位符"):
+            project.edit("a", "证物 {0} 与证词矛盾", False)
+
+    def test_failed_batch_resumes_through_real_offline_http(self):
+        project = self.project()
+        returned = {"a": "证物 {0}", "b": "反对", "c": "证人"}
+        received = []
+        statuses = []
+
+        def respond(rows, authorization):
+            self.assertEqual(authorization, "Bearer integration-test-key")
+            key = rows[0]["id"]
+            if key == "b" and key not in received:
+                received.append(key)
+                return 503, []
+            received.append(key)
+            return 200, [{"id": key, "translation": returned[key]}]
+
+        def progress(done, total, message):
+            statuses.append((done, total, message))
+
+        with http_provider(respond) as config:
+            first = project.translate(config, False, Event(), progress)
+            self.assertIn("已保存 2/3", first)
+            self.assertIn("503", first)
+            reopened = self.project()
+            self.assertEqual(reopened.by_id["a"]["translation"], "证物 {0}")
+            self.assertEqual(reopened.by_id["b"]["translation"], "")
+            second = reopened.translate(config, False, Event(), progress)
+        self.assertIn("已保存 1/1", second)
+        self.assertEqual(received, ["a", "b", "c", "b"])
+        self.assertEqual(statuses[-1][:2], (1, 1))
+        self.assertEqual({key: self.project().by_id[key]["translation"] for key in returned}, returned)
+
+    def test_cancel_during_http_leaves_entries_pending(self):
+        project = self.project()
+        cancel = Event()
+        received = []
+
+        def respond(rows, authorization):
+            received.extend(rows)
+            cancel.set()
+            return 200, [{"id": "a", "translation": "证物 {0}"}]
+
+        with http_provider(respond) as config:
+            result = project.translate(config, False, cancel, lambda *_: None)
+        self.assertIn("已暂停", result)
+        self.assertEqual([row["id"] for row in received], ["a"])
+        self.assertTrue(all(not entry["translation"] for entry in self.project().entries))
+
+    def test_parallel_dispatch_overlaps_requests_and_can_be_disabled(self):
+        for parallel, expected in ((True, 2), (False, 1)):
+            with self.subTest(parallel=parallel):
+                active = peak = 0
+                together = Event()
+                lock = Lock()
+
+                def respond(rows, authorization):
+                    nonlocal active, peak
+                    with lock:
+                        active += 1
+                        peak = max(active, peak)
+                        if active == 2:
+                            together.set()
+                    if parallel:
+                        together.wait(1.5)
+                    with lock:
+                        active -= 1
+                    return 200, [{"id": row["id"], "translation": row["source"] + " 译文"} for row in rows]
+
+                with http_provider(respond) as config:
+                    result = self.project().translate(
+                        dict(config, parallel=parallel, concurrency=2),
+                        True, Event(), lambda *_: None,
+                    )
+                self.assertEqual(peak, expected)
+                self.assertIn("已保存 3/3", result)
+                self.assertFalse(self.project().unfinished_ids)
+
+    def test_context_reads_full_scan_for_incremental_requests(self):
+        project = self.project()
+        project.edit("b", "反对", True)
+        sibling = {"source": self.entries[1]["source"], "context": "Court"}
+
+        def context(scanned, entries, depth):
+            self.assertIs(scanned, project.scan)
+            self.assertEqual(depth, 7)
+            self.assertNotIn("b", [item["id"] for item in entries])
+            return [{"id": item["id"], "before": [sibling], "after": []} for item in entries]
+
+        def translate(batch, target, config, cancel):
+            self.assertEqual(config["batch_context"], [
+                {"id": entry["id"], "before": [sibling], "after": []} for entry in batch
+            ])
+            return {item["id"]: item["source"] + "已译" for item in batch}
+
+        with patch.object(backend.game, "batch_context", context, create=True):
+            with patch.object(backend.engine, "translate", translate):
+                result = project.translate({"mode": "context", "context_depth": 7}, False, Event(), lambda *_: None)
+        self.assertIn("已保存 2/2", result)
+        self.assertEqual(self.project().by_id["b"]["translation"], "反对")
+
+    def test_independent_review_selects_existing_unlocked_and_resumes_remaining(self):
+        self.entries.append({"id": "d", "key": "ui.d", "source": "Order", "context": "Court", "placeholders": []})
+        project = self.project()
+        project.edit("a", "证据 {0}", False)
+        project.edit("b", "反对", False)
+        project.edit("c", "证人", True)
+        cancel = Event()
+        calls = []
+        config = {"review_scope": "single", "review_context_depth": 12, "context_depth": 0}
+        reference = {"source": "Witness", "context": "Court"}
+
+        def context(scan, entries, depth):
+            self.assertEqual(depth, 12)
+            return [{"id": entries[0]["id"], "before": [reference], "after": []}]
+
+        def review(batch, target, settings, stop):
+            self.assertEqual(len(batch), 1)
+            key = batch[0]["id"]
+            self.assertIn(key, ("a", "b"))
+            self.assertEqual(settings["batch_context"][0]["before"], [reference])
+            calls.append(key)
+            return {key: {"translation": "证物 {0}", "reason": "明确证物编号"}
+                    if key == "a" else {"translation": "", "reason": ""}}
+
+        with patch.object(backend.engine, "validate_review_config", create=True), \
+                patch.object(backend.game, "batch_context", context, create=True), \
+                patch.object(backend.engine, "review", review, create=True):
+            summary = project.review(config, cancel, lambda done, *_: cancel.set() if done else None)
+            self.assertIn("已暂停，已复核 1/2 条", summary)
+            reopened = self.project()
+            self.assertEqual(reopened.review_remaining, 1)
+            self.assertEqual(reopened.review_suggestions()[0]["context_count"], 1)
+            self.assertEqual(reopened.by_id["a"]["translation"], "证据 {0}")
+            cancel.clear()
+            summary = reopened.review(config, cancel, lambda *_: None)
+            self.assertIn("复核完成，已复核 1/1 条", summary)
+            self.assertEqual(reopened.apply_reviews(["a"]), 1)
+        self.assertEqual(calls, ["a", "b"])
+        saved = self.project()
+        self.assertEqual(saved.by_id["a"]["translation"], "证物 {0}")
+        self.assertEqual(saved.by_id["c"]["translation"], "证人")
+        self.assertFalse(saved.by_id["d"]["translation"])
+        self.assertEqual(saved.review_suggestions(), [])
+
+    def test_segment_can_propose_multiple_changes_and_bulk_apply_is_atomic(self):
+        project = self.project()
+        project.edit("a", "证据 {0}", False)
+        project.edit("b", "反对", False)
+
+        def review(batch, target, config, cancel):
+            self.assertEqual([row["id"] for row in batch], ["a", "b"])
+            return {"a": {"translation": "证物 {0}", "reason": "证物编号"},
+                    "b": {"translation": "异议", "reason": "庭审用语"}}
+
+        with patch.object(backend.engine, "validate_review_config", create=True), \
+                patch.object(backend.engine, "review", review, create=True):
+            result = project.review({"review_scope": "segment", "review_context_depth": 0},
+                                    Event(), lambda *_: None)
+        self.assertIn("复核完成，已复核 2/2 条", result)
+        rows = project.review_suggestions()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["group"], rows[1]["group"])
+
+        # A different window may save a manual edit after this window opened.
+        self.project().edit("b", "手工异议", True)
+        self.assertTrue(project.review_suggestions()[1]["stale"])
+        with self.assertRaisesRegex(ValueError, "译文已修改或锁定"):
+            project.apply_reviews(["a", "b"])
+        self.assertEqual(self.project().by_id["a"]["translation"], "证据 {0}")
+        self.assertEqual(project.dismiss_reviews(["b"]), 1)
+        self.assertEqual(project.apply_reviews(["a"]), 1)
+
+    def test_segment_review_round_trips_through_offline_chat_service(self):
+        project = self.project()
+        project.edit("a", "证据 {0}", False)
+        project.edit("b", "反对", False)
+        followed = []
+
+        def respond(rows, authorization):
+            followed.append([row["id"] for row in rows])
+            self.assertEqual([row["current"] for row in rows], ["证据 {0}", "反对"])
+            return 200, [{"id": row["id"], "status": "revise", "translation": word, "reason": "庭审语境"}
+                         for row, word in zip(rows, ("证物 {0}", "异议"), strict=True)]
+
+        with http_provider(respond, marker="审核目标 ", result_field="reviews") as config:
+            status = project.review(dict(config, review_prompt="审核目标 {text}", review_scope="segment",
+                                         review_context_depth=0), Event(), lambda *_: None)
+        self.assertEqual(followed, [["a", "b"]])
+        self.assertIn("复核完成，已复核 2/2 条", status)
+        reopened = self.project()
+        self.assertEqual(reopened.by_id["a"]["translation"], "证据 {0}")
+        self.assertEqual(reopened.apply_reviews(["a", "b"]), 2)
+        self.assertEqual(self.project().by_id["a"]["translation"], "证物 {0}")
+
+    def test_selected_retranslation_preserves_prior_pending_ids(self):
+        project = self.project()
+        cancel = Event()
+        def translate(batch, target, config, stop):
+            return {row["id"]: row["source"] + " 重译" for row in batch}
+
+        with patch.object(backend.engine, "translate", translate):
+            project.translate({"batch_size": 1}, True, cancel,
+                              lambda done, *_: cancel.set() if done else None)
+            reopened = self.project()
+            self.assertEqual(reopened.unfinished_ids, {"b", "c"})
+            cancel.clear()
+            reopened.translate({"only_ids": ["a"]}, True, cancel, lambda *_: None)
+        self.assertEqual(self.project().unfinished_ids, {"b", "c"})
+
+    def test_subscription_quota_stops_dispatching_new_batches(self):
+        project = self.project()
+        called = []
+
+        def translate(batch, target, config, stop):
+            called.extend(row["id"] for row in batch)
+            raise backend.engine.SubscriptionQuotaError("已达到 ChatGPT 订阅用量上限。")
+
+        with patch.object(backend.engine, "translate", translate):
+            summary = project.translate({"batch_size": 1}, True, Event(), lambda *_: None)
+        self.assertEqual(called, ["a"])
+        self.assertIn("已达到 ChatGPT 订阅用量上限", summary)
+        self.assertEqual(self.project().unfinished_ids, {"a", "b", "c"})
+
+    def test_opens_pre_upgrade_memory_and_pending_tables(self):
+        backend.memory_dir().mkdir(parents=True)
+        engine_fingerprint = backend._sha(self.archive)
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db, db:
+            db.execute("""CREATE TABLE memory (lang TEXT, id TEXT, source TEXT, hint TEXT,
+                translation TEXT, locked INTEGER, PRIMARY KEY(lang,id))""")
+            db.execute("""CREATE TABLE pending (lang TEXT, version TEXT, id TEXT,
+                PRIMARY KEY(lang,version,id))""")
+            db.execute("INSERT INTO memory VALUES (?,?,?,?,?,?)",
+                       ("zh-CN", "a", "Evidence {0}", "ui.a", "旧译文 {0}", 1))
+            db.execute("INSERT INTO pending VALUES (?,?,?)", ("zh-CN", engine_fingerprint, "b"))
+        project = self.project()
+        self.assertEqual(project.by_id["a"]["translation"], "旧译文 {0}")
+        self.assertTrue(project.by_id["a"]["locked"])
+        self.assertEqual(project.unfinished_ids, {"b"})
+        self.assertEqual(project.review_suggestions(), [])
+
+    def test_credentials_roundtrip_uses_actual_windows_protection(self):
+        keep = "test-secret-for-dpapi-only"
+        discard = "unsaved-key-for-test-only"
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": keep,
+                               "secondary": {"provider": "Custom", "remember": False, "api_key": discard}})
+        settings_text = (self.data / "config.json").read_text(encoding="utf-8")
+        self.assertNotIn(keep, settings_text)
+        self.assertNotIn(discard, settings_text)
+        self.assertIn("protected_key", settings_text)
+        settings = backend.load_settings()
+        self.assertEqual(settings["api_key"], keep)
+        self.assertNotIn("api_key", settings["secondary"])
+
+    def test_migrates_settings_wal_snapshot_and_installed_original_between_windows(self):
+        legacy = self.workspace / "legacy"
+        legacy.mkdir()
+        key = "old-test-secret-for-windows-dpapi"
+        settings = backend._credentials({"provider": "OpenAI", "remember": True, "api_key": key}, False)
+        settings["profiles"] = {"older": {"api_key": "incorrectly stored test value"}}
+        old_config = legacy / "settings.json"
+        old_config.write_text(json.dumps(settings), encoding="utf-8")
+        original = backend._sha(self.archive)
+        code = backend.hashlib.sha256(backend.os.fsencode(str(self.folder.resolve()).casefold())).hexdigest()[:20]
+        stored = legacy / "originals" / code / original / "resources" / "app.asar"
+        stored.parent.mkdir(parents=True)
+        stored.write_bytes(self.original)
+        self.archive.write_bytes(b"installed translated archive")
+        patched = backend._sha(self.archive)
+        record = stored.parents[2] / "install.json"
+        record.write_text(json.dumps({"original": original, "patched": [patched]}), encoding="utf-8")
+
+        portable = self.data / "translation-memory"
+        old_database = legacy / "translations.db"
+        with closing(sqlite3.connect(old_database)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("""CREATE TABLE memory (lang TEXT, id TEXT, source TEXT, hint TEXT,
+                translation TEXT, locked INTEGER, PRIMARY KEY(lang,id))""")
+            db.execute("""CREATE TABLE pending (lang TEXT, version TEXT, id TEXT,
+                PRIMARY KEY(lang,version,id))""")
+            db.execute("""CREATE TABLE reviews (
+                lang TEXT, version TEXT, id TEXT, baseline TEXT, status TEXT, proposed TEXT DEFAULT '',
+                reason TEXT DEFAULT '', context_count INTEGER DEFAULT 0, PRIMARY KEY(lang,version,id))""")
+            db.execute("INSERT INTO memory VALUES (?,?,?,?,?,?)",
+                       ("zh-CN", "a", "Evidence {0}", "ui.a", "旧译文 {0}", 1))
+            db.execute("INSERT INTO pending VALUES (?,?,?)", ("zh-CN", original, "b"))
+            db.execute("INSERT INTO reviews (lang,version,id,baseline,status) VALUES (?,?,?,?,?)",
+                       ("zh-CN", original, "a", "旧译文 {0}", "queued"))
+            db.commit()
+            main_bytes = old_database.read_bytes()
+            wal = legacy / "translations.db-wal"
+            self.assertGreater(wal.stat().st_size, 0)
+
+            barrier = Barrier(2)
+
+            def read_from_window():
+                barrier.wait(timeout=5)
+                return backend.load_settings()
+
+            with (patch.object(backend, "_APPLICATION_ROOT", self.data),
+                  patch.object(backend, "LEGACY_DATA", legacy),
+                  ThreadPoolExecutor(max_workers=2) as pool):
+                windows = [pool.submit(read_from_window) for _ in range(2)]
+                for window in windows:
+                    self.assertEqual(window.result(timeout=8)["api_key"], key)
+                project = self.project()
+                self.assertTrue(project.installed)
+                self.assertEqual(project.scan.fingerprint, original)
+                self.assertEqual(project.by_id["a"]["translation"], "旧译文 {0}")
+                self.assertTrue(project.by_id["a"]["locked"])
+                self.assertEqual(project.unfinished_ids, {"b"})
+                self.assertEqual(project.review_remaining, 1)
+                project.restore()
+                self.assertEqual(self.archive.read_bytes(), self.original)
+            self.assertEqual(old_database.read_bytes(), main_bytes)
+
+        self.assertEqual(stored.read_bytes(), self.original)
+        self.assertEqual(old_config.read_text(encoding="utf-8"), json.dumps(settings))
+        new_config = (self.data / "config.json").read_text(encoding="utf-8")
+        self.assertNotIn(key, new_config)
+        self.assertNotIn("incorrectly stored test value", new_config)
+        self.assertIn(settings["protected_key"], new_config)
+        self.assertTrue((portable / ".legacy-migrated-v1").is_file())
+        self.assertTrue((portable / "translations.db").is_file())
+
+    def test_migration_can_resume_and_respects_existing_portable_data(self):
+        legacy = self.workspace / "legacy"
+        legacy.mkdir()
+        old_config = legacy / "settings.json"
+        old_config.write_text('{"selection":"old"}', encoding="utf-8")
+        with closing(sqlite3.connect(legacy / "translations.db")) as db, db:
+            db.execute("CREATE TABLE older (setting TEXT)")
+        with patch.object(backend, "_snapshot_database", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "无法迁移"):
+                backend._migrate_legacy(legacy)
+        self.assertFalse((backend.memory_dir() / ".legacy-migrated-v1").exists())
+        backend.save_settings({"selection": "portable"})
+        database = backend.memory_dir() / "translations.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE portable (setting TEXT)")
+        backup = backend.memory_dir() / "originals" / ("a" * 20)
+        backup.mkdir(parents=True)
+        (backup / "install.json").write_text('{"selection":"portable"}', encoding="utf-8")
+        old_backup = legacy / "originals" / backup.name
+        old_backup.mkdir(parents=True)
+        (old_backup / "install.json").write_text('{"selection":"old"}', encoding="utf-8")
+
+        backend._migrate_legacy(legacy)
+        self.assertEqual(backend.load_settings(), {"selection": "portable"})
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(), [("portable",)])
+        self.assertEqual((backup / "install.json").read_text(encoding="utf-8"), '{"selection":"portable"}')
+        database.unlink()
+        backend._migrate_legacy(legacy)
+        self.assertFalse(database.exists())
+
+    def test_unwritable_portable_folder_reports_where_to_move_program(self):
+        with patch.object(backend, "_write_json", side_effect=PermissionError):
+            with self.assertRaisesRegex(OSError, "有写入权限的文件夹"):
+                backend.save_settings({"selection": "test"})
+        legacy = self.workspace / "legacy"
+        legacy.mkdir()
+        (legacy / "settings.json").write_text("{}", encoding="utf-8")
+        with patch.object(Path, "mkdir", side_effect=PermissionError):
+            with self.assertRaisesRegex(OSError, "有写入权限的文件夹"):
+                backend._migrate_legacy(legacy)
+
+
+if __name__ == "__main__":
+    unittest.main()

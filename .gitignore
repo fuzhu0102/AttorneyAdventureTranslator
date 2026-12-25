@@ -1,0 +1,8 @@
+__pycache__/
+build/
+release/
+*.pyc
+.venv/
+config.json
+translation-memory/
+/AGENTS.md
