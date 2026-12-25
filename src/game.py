@@ -15,6 +15,15 @@ from typing import Iterator
 
 from tree_sitter import Language, Node, Parser
 import tree_sitter_javascript
+import case_values
+import inline_context
+import plurals
+import ui_extra
+import runtime_patch
+import charge_patch
+import live_roles
+import glossary_patch
+import plural_suffix
 
 _BUILD = "release/build"
 _ASSETS = f"{_BUILD}/assets"
@@ -35,7 +44,7 @@ _RENDER_KEYS = frozenset({
 _DATA_KEYS = _RENDER_KEYS | frozenset({
     "answer", "author", "backstory", "body", "cardTitle", "caseSummary",
     "choiceText", "citation", "comment", "consequence", "content", "context",
-    "defaultText", "detail", "details", "dialogue", "display", "displayLabel",
+    "defaultText", "describe", "detail", "details", "dialogue", "display", "displayLabel",
     "displayName", "documentText", "ending", "explanation", "failureMessage",
     "facts", "feedback", "flavorText", "guidance", "headline", "help",
     "instruction", "instructions", "intro", "line", "lines", "locationName",
@@ -45,6 +54,13 @@ _DATA_KEYS = _RENDER_KEYS | frozenset({
     "statement", "successMessage", "tagline", "teaser", "testimony", "transcript",
     "tutorialText", "verdictText", "witnessName",
 })
+_ADDITIONAL_DATA_KEYS = frozenset({
+    "about", "account", "argument", "assertion", "basis", "blurb", "collected", "crossOne", "crossTwo", "definition", "depA", "desc",
+    "examPrompt", "holding", "impact", "inGame", "issue", "judgeResponse", "leverage", "offScreenHint",
+    "hearsay", "onTheRecord", "payoff", "phrase", "procedure", "proceduralHistory", "professorPrompt", "rationale", "reasoning",
+    "relief", "reputation", "safeAnswer", "stateLabel", "statePrompt", "stem", "trapAnswer",
+})
+_DATA_KEYS = _DATA_KEYS | _ADDITIONAL_DATA_KEYS
 _BROAD_DATA_KEYS = frozenset({
     "name", "display", "context", "reason", "notes", "content", "text", "label",
     "title", "statement", "response", "detail",
@@ -337,20 +353,25 @@ class _Candidate:
     modes: int
     group: tuple | None = None
     position: tuple[int, int] = (0, 0)
+    variable_types: tuple[str, ...] = ()
 
     def entry(self) -> dict:
-        return {
+        result = {
             "id": _sha(_json_bytes([self.key, self.source, self.expanded]))[:32],
             "source": self.source,
             "context": self.context,
             "key": self.key,
             "placeholders": list(dict.fromkeys(_PLACEHOLDER.findall(self.source))),
         }
+        if self.variable_types and all(x == 'inline' for x in self.variable_types):
+            result['variable_types'] = list(self.variable_types)
+        return result
 
 
 def _record(dest: dict, source: str, context: str, key: str, expanded: tuple[str, ...],
             priority: int, *, sequence: bool = False, groups: dict | None = None,
-            group: tuple | None = None, position: tuple[int, int] = (0, 0)) -> None:
+            group: tuple | None = None, position: tuple[int, int] = (0, 0),
+            preserve_existing: bool = False) -> None:
     if not _natural(source, visible=priority >= 2):
         return
     if expanded:
@@ -362,7 +383,7 @@ def _record(dest: dict, source: str, context: str, key: str, expanded: tuple[str
         if not parts[0].strip() and not parts[-1].strip() and not any(len(part.strip()) >= 3 for part in parts[1:-1]):
             return
     mode = 2 if sequence else 1
-    candidate = _Candidate(source, context, key, expanded, priority, mode, group, position)
+    candidate = _Candidate(source, context, key, expanded, -1 if preserve_existing else priority, mode, group, position)
     pair = source, expanded
     if group is not None and groups is not None:
         groups.setdefault(group, {})[position, pair] = candidate
@@ -370,7 +391,7 @@ def _record(dest: dict, source: str, context: str, key: str, expanded: tuple[str
     if previous is None:
         dest[pair] = candidate
     else:
-        preferred = candidate if candidate.priority > previous.priority else previous
+        preferred = candidate if not preserve_existing and candidate.priority > previous.priority else previous
         dest[pair] = replace(preferred, modes=previous.modes | mode)
 
 def _jsx_imports(root: Node, data: bytes) -> tuple[set[str], list[tuple[int, int, str]]]:
@@ -408,6 +429,79 @@ def _jsx_parts(node: Node, data: bytes, aliases: set[str]) -> tuple[Node, Node] 
         return None
     tag, props = arglist.named_children[:2]
     return tag, props
+
+
+def _inline_skeletons(root, data, aliases):
+    """Find literal-only JSX surroundings around safe inline elements."""
+    found, deferred = set(), set()
+    for node in _walk(root):
+        parsed = _jsx_parts(node, data, aliases)
+        if not parsed:
+            continue
+        tag, props = parsed
+        parent = _literal(tag, data)
+        if not parent or parent[0] not in {'p', 'span', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'} or props.type != 'object':
+            continue
+        fields = {_name(p.child_by_field_name('key'), data): p.child_by_field_name('value') for p in props.named_children if p.type == 'pair'}
+        if any(p.type != 'pair' for p in props.named_children):
+            continue
+        if any(k.startswith('on') or k in {'contentEditable', 'hidden', 'dangerouslySetInnerHTML'} for k in fields):
+            continue
+        children = fields.get('children')
+        if children is None or children.type != 'array':
+            continue
+        variants, slots, conditional = [''], 0, False
+        for child in children.named_children:
+            value = _literal(child, data)
+            if value and not value[1] and child.type == 'string':
+                variants = [x + value[0] for x in variants]
+                continue
+            if child.type == 'ternary_expression':
+                branches = [_literal(child.child_by_field_name(k), data) for k in ('consequence', 'alternative')]
+                if any(x is None or x[1] or len(x[0]) > 80 for x in branches) or len(variants) * 2 > 8:
+                    break
+                variants = [prefix + branch[0] for prefix in variants for branch in branches]
+                conditional = True
+                continue
+            inline = _jsx_parts(child, data, aliases)
+            if not inline:
+                break
+            inner, options = inline
+            literal = _literal(inner, data)
+            if not literal or literal[0] not in {'strong', 'em', 'b', 'i', 'span'} or options.type != 'object':
+                break
+            if any(x.type != 'pair' for x in options.named_children):
+                break
+            keys = [_name(x.child_by_field_name('key'), data) for x in options.named_children if x.type == 'pair']
+            if any(k.startswith('on') or k in {'contentEditable', 'hidden', 'dangerouslySetInnerHTML'} for k in keys):
+                break
+            variants = [x + '{' + str(slots) + '}' for x in variants]
+            slots += 1
+        else:
+            for source in variants:
+                if 1 <= slots <= 4 and 12 <= len(source) <= 240 and len(re.sub(r'\{\d+\}', '', source).strip()) >= 8:
+                    (deferred if conditional else found).add((parent[0], source))
+    return found, deferred
+
+
+def _static_inline_texts(root, data, aliases):
+    found = set()
+    for node in _walk(root):
+        parsed = _jsx_parts(node, data, aliases)
+        if not parsed:
+            continue
+        tag, props = parsed
+        name = _literal(tag, data)
+        if not name or name[0] not in {'strong', 'em', 'b', 'i', 'span'} or props.type != 'object':
+            continue
+        for pair in props.named_children:
+            if pair.type != 'pair' or _name(pair.child_by_field_name('key'), data) != 'children':
+                continue
+            value = pair.child_by_field_name('value')
+            literal = _literal(value, data)
+            if value.type == 'string' and literal and not literal[1] and len(literal[0]) <= 240:
+                found.add(literal[0])
+    return found
 
 
 def _scope(node: Node) -> Node:
@@ -453,17 +547,63 @@ def _text_sequences(node: Node, data: bytes, aliases: set[str]) -> Iterator[tupl
             pieces.append(token)
 
 
-def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list[tuple[int, int, str]]:
+def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_signatures=None, late_candidates=None) -> list[tuple[int, int, str]]:
     tree = _parse(data, path)
     root = tree.root_node
+    if suffix_signatures is not None:
+        for source, slots in plural_suffix.collect(root, data, _walk, _literal).items():
+            if source in suffix_signatures and suffix_signatures[source] != slots:
+                suffix_signatures[source] = None
+            else:
+                suffix_signatures.setdefault(source, slots)
     aliases, imports = _jsx_imports(root, data)
     screen = _CHUNK.sub("", path.rsplit("/", 1)[-1])
     if screen == "index":
         screen = "Main game"
+        # These phrases are generated into calendar descriptions, rather than
+        # appearing directly as JSX children.
+        candidates = []
+        if b'Completed ${' in data:
+            candidates.append('Completed {0}')
+        if b' still to book' in data:
+            candidates.extend(('{0} witness still to book.', '{0} witnesses still to book.',
+                               '{0} still to book.'))
+        for source in candidates:
+            _record(dest, source, f'{screen} • calendar description',
+                    'renderer/Main game/calendar description', ('{0}',), 2,
+                    preserve_existing=True)
+        if b'type:"planner_"+' in data:
+            action_table = re.search(rb'\{prepare_case:\d+,prepare_depositions:\d+,[^{}]{1,900}\}', data)
+            if action_table:
+                for raw in re.findall(rb'([a-z_]+):\d+', action_table.group()):
+                    source = raw.decode('ascii').replace('_', ' ').title()
+                    _record(dest, source, 'CaseWorkspaceView • planner event title',
+                            'renderer/timeline planner action', (), 2, preserve_existing=True)
+    if screen == 'CaseWorkspaceView' and b'timeline-entry-metadata' in data:
+        # These values are business data until rendered in the timeline.
+        key = 'renderer/timeline display'
+        for source, tokens in (('Court record', ()), ('Planner: {0}', ('{0}',)), ('Updated {0}', ('{0}',))):
+            pair = (source, tokens)
+            if pair not in dest:
+                dest[pair] = _Candidate(source, 'CaseWorkspaceView • timeline display', key, tokens, 2, 1)
+        if b'Review and disclose' in data:
+            for source in ('Review and disclose: {0}', 'Review: {0}'):
+                _record(dest, source, f'{screen} • evidence task title',
+                        f'renderer/{screen}/evidence task title', ('{0}',), 2,
+                        preserve_existing=True)
+        if b'rounded-full text-xs bg-[color:var(--color-bg-tertiary)]' in data:
+            for source in ('other', 'court'):
+                dest.setdefault((source, ()), _Candidate(source, f'{screen} • calendar category',
+                                'renderer/calendar category', (), 2, 1))
+    if screen == 'PracticeDashboard' and b'Due in ${' in data:
+        for source in ('Due in {0} day', 'Due in {0} days'):
+            _record(dest, source, f'{screen} • deadline', f'renderer/{screen}/deadline',
+                    ('{0}',), 2, preserve_existing=True)
 
     declarations = {}
     props = {}
     pairs = []
+    deferred_variants = []
     for node in _walk(root):
         if node.type == "variable_declarator":
             name = node.child_by_field_name("name")
@@ -480,7 +620,7 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
             pairs.append(node)
 
     def collect(node: Node, field: str, where: str, priority: int, anchor: int, group: tuple,
-                depth: int = 0, seen: frozenset[int] = frozenset()) -> None:
+                depth: int = 0, seen: frozenset[int] = frozenset(), preserve_existing: bool = False) -> None:
         if depth > 9 or node.id in seen:
             return
         next_seen = seen | {node.id}
@@ -489,7 +629,31 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
         context = f"{screen} • {where} • {field}"
         site = {"groups": groups, "group": group, "position": (anchor, node.start_byte)}
         if literal is not None:
-            _record(dest, literal[0], context, key, literal[1], priority, **site)
+            _record(dest, literal[0], context, key, literal[1], priority, preserve_existing=preserve_existing, **site)
+            if node.type == "template_string":
+                for branch, position in case_values.alternatives(node, data, _decode_segment):
+                    _record(dest, branch, context, key + "/variable", (), priority,
+                            groups=groups, group=group, position=(anchor, position),
+                            preserve_existing=True)
+                for nested in _walk(node):
+                    if nested.type != "template_string":
+                        continue
+                    if nested.id != node.id:
+                        # Only an immediately invoked expression's return value
+                        # becomes part of the enclosing visible text.
+                        parent = nested.parent
+                        if parent is None or parent.type != "arrow_function" or parent.child_by_field_name("body") != nested:
+                            continue
+                        enclosing = parent.parent
+                        if enclosing is not None and enclosing.type == "parenthesized_expression":
+                            enclosing = enclosing.parent
+                        if enclosing is None or enclosing.type != "call_expression":
+                            continue
+                        inner = _literal(nested, data)
+                        if inner is not None:
+                            deferred_variants.append((inner[0], context, key, inner[1], priority, False, site))
+                    for source, placeholders in plurals.template_variants(nested, data, _literal, _decode_segment):
+                        deferred_variants.append((source, context, key, placeholders, priority, False, site))
             return
         candidates = []
         if node.type == "ternary_expression":
@@ -499,6 +663,16 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
             if node.type == "array" and field == "children" and priority >= 2:
                 for value, tokens in _text_sequences(node, data, aliases):
                     _record(dest, value, context, key, tokens, priority, sequence=True, **site)
+                chunk = []
+                for child in node.named_children + [None]:
+                    if child is not None and child.type == "comment":
+                        continue
+                    if child is None or any(_jsx_parts(item, data, aliases) for item in _walk(child)):
+                        for value, tokens in plurals.sequence_variants(chunk, data, _literal):
+                            deferred_variants.append((value, context, key, tokens, priority, True, site))
+                        chunk = []
+                    else:
+                        chunk.append(child)
         elif node.type == "binary_expression":
             operator = _raw(node.child_by_field_name("operator"), data)
             if operator in {b"??", b"||"}:
@@ -516,9 +690,19 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
                 if current.parent is None:
                     break
                 current = _scope(current.parent)
+        elif field == "describe" and node.type in {"arrow_function", "function_expression"}:
+            body = node.child_by_field_name("body")
+            if body is not None:
+                if body.type == "statement_block":
+                    # Only direct returns belong to this function; nested callbacks
+                    # can contain unrelated strings and must not be traversed.
+                    candidates = [child.named_children[0] for child in body.named_children
+                                  if child.type == "return_statement" and child.named_children]
+                else:
+                    candidates = [body]
         for candidate in candidates:
             if candidate is not None:
-                collect(candidate, field, where, priority, anchor, group, depth + 1, next_seen)
+                collect(candidate, field, where, priority, anchor, group, depth + 1, next_seen, preserve_existing)
 
     def context_group(pair: Node, tag: str | None) -> tuple:
         owner = pair.parent
@@ -543,6 +727,43 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
 
     for pair in pairs:
         field = _name(pair.child_by_field_name("key"), data)
+        if pair.parent.type == "object":
+            siblings = {_name(prop.child_by_field_name("key"), data)
+                        for prop in pair.parent.named_children if prop.type == "pair"}
+            value = pair.child_by_field_name("value")
+            legal_comparison = (screen == "Main game" and field in {"washington", "general"}
+                                and {"id", "citation", "title", "washington"} <= siblings)
+            court_result = (screen in {"ArraignmentOverlay", "TrialView"} and field == "result"
+                            and {"id", "text", "result"} <= siblings)
+            if (legal_comparison or court_result) and value is not None:
+                collect(value, field, "game data", 2, pair.start_byte,
+                        context_group(pair, None), preserve_existing=True)
+            if field in {"checklist", "requirements", "intakeNotes"} and value is not None and value.type == "array":
+                for child in value.named_children:
+                    if child.type in {"string", "template_string"}:
+                        collect(child, field, "game data", 2, pair.start_byte,
+                                (path, "text array", value.start_byte), preserve_existing=True)
+        if field in {"choices", "options"} and pair.parent.type == "object":
+            sibling_keys = {_name(prop.child_by_field_name("key"), data)
+                            for prop in pair.parent.named_children if prop.type == "pair"}
+            value = pair.child_by_field_name("value")
+            recognized = ((field == "choices" and {"stem", "choices", "answer"} <= sibling_keys)
+                          or (screen == "VersusApp" and field == "options"
+                              and {"prompt", "correctResponse", "options"} <= sibling_keys))
+            if recognized and value is not None and value.type == "array":
+                for child in value.named_children:
+                    if child.type == "string":
+                        collect(child, field, "game data", 2, pair.start_byte,
+                                context_group(pair, None), preserve_existing=True)
+        if field in {"q", "a"} and pair.parent.type == "object":
+            sibling_keys = {_name(prop.child_by_field_name("key"), data)
+                            for prop in pair.parent.named_children if prop.type == "pair"}
+            if ((field == "q" and {"safeAnswer", "trapAnswer"} <= sibling_keys)
+                    or (screen == "VersusApp" and {"q", "a"} <= sibling_keys)):
+                value = pair.child_by_field_name("value")
+                if value is not None:
+                    collect(value, field, "game data", 2, pair.start_byte,
+                            context_group(pair, None), preserve_existing=True)
         if field not in _DATA_KEYS:
             continue
         value = pair.child_by_field_name("value")
@@ -559,7 +780,8 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
             site = _identity(pair, data)
             priority = 2 if site or field not in _BROAD_DATA_KEYS else 1
             where = f"game data {site}" if site else "game data"
-            collect(value, field, where, priority, pair.start_byte, context_group(pair, None))
+            collect(value, field, where, priority, pair.start_byte, context_group(pair, None),
+                    preserve_existing=field in _ADDITIONAL_DATA_KEYS)
 
     # String keys in tutorial maps are stable translation contexts.
     for pair in pairs:
@@ -570,6 +792,211 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
                 # Tutorial keys commonly use a prefix for each exercise or screen.
                 group = path, "tutorial", pair.parent.start_byte, key.rsplit(".", 1)[0]
                 collect(value, "text", key, 3, pair.start_byte, group)
+
+    for key_node, value in ui_extra.tutorial_returns(root, data, path, _walk):
+        field = _name(key_node, data)
+        collect(value, field, "tutorial", 2, key_node.start_byte,
+                (path, "tutorial return", key_node.start_byte), preserve_existing=True)
+    for field_node, value in ui_extra.visible_bindings(root, data, _walk):
+        field = _name(field_node, data)
+        for sentence in ui_extra.complete_sentences(value, data, _literal):
+            collect(sentence, field, "game data", 2, sentence.start_byte,
+                    (path, "visible binding", value.start_byte), preserve_existing=True)
+    for sentence in ui_extra.direct_sentences(root, data, _walk, _literal):
+        collect(sentence, "text", "visible sentence", 2, sentence.start_byte,
+                (path, "visible sentence", sentence.start_byte), preserve_existing=True)
+
+    # Investigator notes are selected from arrays grouped by case type before
+    # being assigned to the returned case file. Follow only this data field.
+    def notes_values(node: Node, group: tuple, seen: frozenset[int] = frozenset(), depth: int = 0) -> None:
+        if node.id in seen or depth > 16:
+            return
+        seen = seen | {node.id}
+        literal = _literal(node, data)
+        if literal is not None:
+            _record(dest, literal[0], f"{screen} • game data • investigatorNotes",
+                    f"renderer/{screen}/game data/investigatorNotes", literal[1], 2,
+                    groups=groups, group=group, position=(node.start_byte, 0), preserve_existing=True)
+            return
+        children = []
+        if node.type == "identifier":
+            current = _scope(node)
+            while True:
+                binding = declarations.get((current.id, _name(node, data)))
+                if binding is not None:
+                    children = [binding]
+                    break
+                if current.parent is None:
+                    break
+                current = _scope(current.parent)
+        elif node.type == "call_expression":
+            args = node.child_by_field_name("arguments")
+            children = [arg for arg in args.named_children if arg.type == "identifier"] if args else []
+        elif node.type == "pair":
+            value = node.child_by_field_name("value")
+            children = [value] if value else []
+        elif node.type == "subscript_expression":
+            value = node.child_by_field_name("object")
+            children = [value] if value else []
+        elif node.type == "ternary_expression":
+            children = [node.child_by_field_name(side) for side in ("consequence", "alternative")]
+            children = [child for child in children if child is not None]
+        elif node.type == "binary_expression":
+            if _raw(node.child_by_field_name("operator"), data) in {b"??", b"||"}:
+                children = [node.child_by_field_name(side) for side in ("left", "right")]
+                children = [child for child in children if child is not None]
+        elif node.type in {"object", "array", "parenthesized_expression"}:
+            children = node.named_children
+        for child in children:
+            next_group = (path, "investigatorNotes", child.start_byte) if child.type == "array" else group
+            notes_values(child, next_group, seen, depth + 1)
+
+    for pair in pairs:
+        if _name(pair.child_by_field_name("key"), data) == "investigatorNotes":
+            value = pair.child_by_field_name("value")
+            if value is not None:
+                notes_values(value, (path, "investigatorNotes", pair.start_byte))
+
+    # Arrays of complete sentences are used for case documents and dialogue.
+    # Require multiple sentence-like entries to avoid treating identifiers,
+    # selectors and isolated technical constants as player-facing text.
+    for node in _walk(root):
+        if node.type != "array":
+            continue
+        trial_lines = (screen == "TrialView" and node.parent is not None
+                       and node.parent.type == "variable_declarator")
+        sentences = []
+        for child in node.named_children:
+            literal = _literal(child, data)
+            if literal is None:
+                continue
+            value, tokens = literal
+            if (len(re.findall(r"\b[A-Za-z]+\b", value)) >= 7
+                    and (trial_lines or re.search(r"[.!?][\"'”’)]?\s*$", value))
+                    and not re.search(r"\b(?:flex|bg|text|border|rounded|px|py)-[\w-]+", value)
+                    and not re.search(r"[<>]|(?:https?://)|\b(?:className|function|const|return)\s*[:=(]", value)):
+                sentences.append((child, value, tokens))
+        if len(sentences) < 2:
+            continue
+        group = (path, "sentence array", node.start_byte)
+        for child, value, tokens in sentences:
+            _record(dest, value, f"{screen} • game data • text array",
+                    f"renderer/{screen}/game data/text array", tokens, 2,
+                    groups=groups, group=group, position=(child.start_byte, 0), preserve_existing=True)
+
+    # Evidence descriptions can also be extended after their initial creation.
+    for node in _walk(root):
+        if node.type != "assignment_expression":
+            continue
+        left = node.child_by_field_name("left")
+        right = node.child_by_field_name("right")
+        if (left is not None and left.type == "member_expression" and right is not None
+                and right.type == "template_string"
+                and _name(left.child_by_field_name("property"), data) == "description"):
+            collect(right, "description", "game data", 2, node.start_byte,
+                    (path, "assignment", node.start_byte), preserve_existing=True)
+    # These values are rendered through computed labels or local state rather
+    # than literal JSX props. Collect them without changing the game values.
+    if screen in {"CaseWorkspaceView", "PracticeDashboard", "Main game", "TutorialManager", "SettingsMenu", "JudgeTemperamentGauge", "ExhibitArtView", "ArraignmentOverlay"}:
+        visible = {
+            "CaseWorkspaceView": {"overview", "timeline", "competency", "negotiation", "done", "current", "upcoming", "None yet", "in {0} days", "In {0} days", "{0} days ago"},
+            "PracticeDashboard": {"{0} in custody"},
+            "Main game": {"{0} in game, saved {1}", "your save from {0}"},
+            "SettingsMenu": {"Audio", "Automatic", "Fullscreen", "Windowed"},
+            "JudgeTemperamentGauge": {"Appear at all court dates", "Unsettled"},
+            "ExhibitArtView": {"Tech-Savvy"},
+            "ArraignmentOverlay": {"Your progress in this hearing will be lost."},
+        }
+        visible["CaseWorkspaceView"].update({"Expert", "Follow-up", "In hand and read.", "Released on recognizance", "Standard authority", "Tomorrow", "Yesterday", "Unread"})
+        visible["PracticeDashboard"].update({"Caseload against capacity", "Compassion fatigue", "Coping risk", "Victim and witness relations", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"})
+        visible["Main game"].update({"Cases resolved", "Trial wins", "Days practiced", "Charging & Pretrial", "Ethics & Discipline", "First appearance handled; bail recorded.", "Money", "New on the docket", "No alcohol", "No driving without a valid license and insurance", "Rules of Law", "Surface-level polite, possibly distant", "Terms", "What your work produced", "GROSS MISDEMEANOR"})
+        visible["Main game"].update({"ADMINISTRATIVE", "DISCOVERY", "HIGH", "LOW", "MEDIUM", "STABLE"})
+        for node in _walk(root):
+            literal = _literal(node, data)
+            if literal is None:
+                continue
+            value, tokens = literal
+            allowed = value in visible.get(screen, set())
+            if screen == "TutorialManager" and node.parent is not None and node.parent.type == "pair":
+                allowed = _name(node.parent.child_by_field_name("key"), data) == "because"
+            if allowed:
+                _record(dest, value, f"{screen} • visible status", f"renderer/{screen}/visible status", tokens, 3,
+                        groups=groups, group=(path, "visible status"), position=(node.start_byte, 0), preserve_existing=True)
+        if screen == "PracticeDashboard" and b'in custody' in data:
+            _record(dest, "{0} in custody", f"{screen} • visible status", f"renderer/{screen}/visible status",
+                    ("{0}",), 3, preserve_existing=True)
+        if screen == "Main game":
+            _record(dest, "No recovery blocks scheduled.", f"{screen} • visible status", f"renderer/{screen}/visible status",
+                    (), 3, preserve_existing=True)
+            if b' still unallocated.' in data:
+                for source in ("{0} hour of today’s schedule is still unallocated.", "{0} hours of today’s schedule are still unallocated."):
+                    _record(dest, source, f"{screen} • visible status", f"renderer/{screen}/visible status", ("{0}",), 3, preserve_existing=True)
+            if b'referrals are' in data and b' more ' in data:
+                for source in ("{0} more referral is waiting.", "{0} more referrals are waiting."):
+                    _record(dest, source, f"{screen} • visible status", f"renderer/{screen}/visible status", ("{0}",), 3, preserve_existing=True)
+    for source, context, key, tokens, priority, sequence, site in deferred_variants:
+        _record(dest, source, context, key, tokens, priority, sequence=sequence,
+                preserve_existing=True, **site)
+    import live_extra
+    live_extra.collect(screen, data, root, _walk, _literal, _record, dest, path, groups)
+    import motion_rulings
+    for source, tokens in motion_rulings.candidates(screen, root, data, _walk, _name, _literal, _decode_segment):
+        _record(dest, source, f'{screen} • motion ruling', f'renderer/{screen}/motion ruling',
+                tokens, 2, preserve_existing=True)
+    import static_visible_extra
+    for field, node in static_visible_extra.candidates(screen, root, data, _walk, _name, _literal):
+        value = _literal(node, data)
+        if value is not None:
+            if field == 'juror occupation' and screen != 'Main game' and late_candidates is not None:
+                late_candidates.append((screen, field, value))
+                continue
+            _record(dest, value[0], f'{screen} • visible data • {field}',
+                    f'renderer/{screen}/visible data/{field}', value[1], 2,
+                    preserve_existing=True)
+    for field, source in static_visible_extra.generated(screen, root, data, _walk, _name, _literal):
+        _record(dest, source, f'{screen} • visible data • {field}',
+                f'renderer/{screen}/visible data/{field}', (), 2, preserve_existing=True)
+    import evidence_task_titles
+    for source in evidence_task_titles.candidates(screen, root, data, _walk, _name, _literal):
+        _record(dest, source, 'CaseWorkspaceView • evidence task title',
+                'renderer/CaseWorkspaceView/evidence short title', (), 2, preserve_existing=True)
+    import versus_display
+    versus_display.collect(screen, data, _record, dest)
+    import quoted_display
+    quoted_display.collect(screen, data, _record, dest)
+    import versus_enums
+    versus_enums.collect(screen, root, data, _walk, _name, _literal, _record, dest)
+    import sentencing_extra
+    sentencing_extra.collect(screen, root, data, _walk, _name, _literal, _record, dest)
+    import versus_outcome
+    versus_outcome.collect(screen, data, _record, dest)
+    if screen == 'Main game':
+        import career_terms
+        career = career_terms.collect(root, data, _walk, _name, _literal)
+        for kind, values in career.items():
+            label = 'skill' if kind == 'skills' else 'title'
+            for source in sorted(values):
+                _record(dest, source, f'Career • {label}', f'renderer/career/{label}', (), 2,
+                        preserve_existing=True)
+    if screen == 'ArraignmentOverlay':
+        import live_hearing
+        for node in live_hearing.candidates(root, data, _walk, _literal):
+            value = _literal(node, data)
+            if value is not None:
+                _record(dest, value[0], f'{screen} • hearing text', f'renderer/{screen}/hearing text',
+                        value[1], 2, groups=groups, group=(path, 'hearing text'),
+                        position=(node.start_byte, 0), preserve_existing=True)
+    if screen != 'SettingsMenu':
+        import mapped_labels
+        for field, node in mapped_labels.candidates(screen, root, data, _walk, _name, _literal, _scope):
+            value = _literal(node, data)
+            if value is not None:
+                # Preserve IDs formerly assigned to the VS evidence tabs.
+                if screen == 'VersusApp':
+                    field = 'evidence tab'
+                _record(dest, value[0], f'{screen} • visible data • {field}',
+                        f'renderer/{screen}/visible data/{field}', value[1], 2,
+                        preserve_existing=True)
     return imports
 
 
@@ -616,6 +1043,10 @@ class Scan:
     _imports: dict[str, list[tuple[int, int, str]]]
     _context_groups: dict[tuple, list[_Candidate]] = field(default_factory=dict)
     _context_positions: dict[str, int] = field(default_factory=dict)
+    _charge_catalog: list[dict] = field(default_factory=list)
+    _plural_suffixes: dict = field(default_factory=dict)
+    _inline_skeletons: set = field(default_factory=set)
+    _static_inline_texts: set = field(default_factory=set)
 
 
 def review_groups(scanned: Scan, entries: list[dict]) -> list[list[dict]]:
@@ -679,6 +1110,16 @@ def scan(folder: str) -> Scan:
         candidates = {}
         groups = defaultdict(dict)
         imports = {}
+        charge_catalog = []
+        catalog_ambiguous = False
+        role_groups = []
+        suffix_signatures = {}
+        inline_skeletons = set()
+        inline_slot_evidence = defaultdict(set)
+        deferred_inline = set()
+        static_inline_texts = set()
+        deferred_visible_lookup = []
+        late_candidates = []
         with path.open("rb") as file:
             metadata = json.loads(archive.read(file, "package.json"))
             if metadata.get("name") != "attorney-adventure" or _HTML not in archive.files:
@@ -688,18 +1129,74 @@ def scan(folder: str) -> Scan:
             version = str(metadata["version"])
             for name in sorted(archive.files):
                 if name.startswith(f"{_ASSETS}/") and name.endswith(".js") and not _VENDOR.match(name.rsplit("/", 1)[-1]):
-                    found = _script_candidates(archive.read(file, name), name, candidates, groups)
+                    script = archive.read(file, name)
+                    found = _script_candidates(script, name, candidates, groups, suffix_signatures, late_candidates)
+                    inline_root = _parse(script, name).root_node
+                    aliases, _ = _jsx_imports(inline_root, script)
+                    import visible_lookup
+                    screen = _CHUNK.sub('', name.rsplit('/', 1)[-1])
+                    if screen == 'index':
+                        screen = 'Main game'
+                    for field, node in visible_lookup.candidates(inline_root, script, _walk, _name, _literal, _scope, _jsx_parts, aliases):
+                        value = _literal(node, script)
+                        if value is not None:
+                            deferred_visible_lookup.append((screen, field, value))
+                    static, deferred = _inline_skeletons(inline_root, script, aliases)
+                    for slot_key, evidence in inline_context.collect(inline_root, script, aliases, _walk, _jsx_parts, _literal, _name).items():
+                        inline_slot_evidence[slot_key].update(evidence)
+                    static_inline_texts.update(_static_inline_texts(inline_root, script, aliases))
+                    inline_skeletons.update(static)
+                    deferred_inline.update(deferred)
+                    if b'defense_counsel:' in script and b'pd_attorney_sallis:' in script:
+                        role_groups.extend(live_roles.extract(_parse(script, name).root_node, script, _walk, _name, _literal))
+                    if b'possession_controlled_substance' in script and b'altNames' in script:
+                        table = charge_patch.catalog(_parse(script, name).root_node, script, _walk, _name, _literal)
+                        if table:
+                            if charge_catalog or catalog_ambiguous:
+                                charge_catalog, catalog_ambiguous = [], True
+                            else:
+                                charge_catalog = table
                     if found:
                         imports[name] = found
                 elif name.startswith(f"{_BUILD}/data/cases/") and name.endswith(".json"):
                     data = json.loads(archive.read(file, name))
                     _case_candidates(data, Path(name).stem, candidates, groups)
+        for item in charge_catalog:
+            _record(candidates, item['name'], 'Charge catalog • name', 'renderer/charge catalog/name', (), 2,
+                    preserve_existing=True)
+        for index, texts in enumerate(role_groups):
+            for position, source in enumerate(texts):
+                _record(candidates, source, 'People panel • description', 'renderer/people panel/description', (), 2,
+                        groups=groups, group=('people panel', index), position=(position, 0), preserve_existing=True)
+        for tag, source in sorted(inline_skeletons):
+            tokens = tuple(_PLACEHOLDER.findall(source))
+            pair = (source, tokens)
+            if pair in candidates:
+                continue
+            _record(candidates, source, 'Inline display • ' + tag, 'renderer/inline display', tokens, 2, preserve_existing=True)
+            if pair in candidates:
+                candidates[pair] = replace(candidates[pair], variable_types=('inline',) * len(tokens))
+        for screen, field, value in late_candidates:
+            _record(candidates, value[0], f'{screen} • visible data • {field}',
+                    f'renderer/{screen}/visible data/{field}', value[1], 2, preserve_existing=True)
+        for screen, field, value in deferred_visible_lookup:
+            _record(candidates, value[0], f'{screen} • visible data • {field}',
+                    f'renderer/{screen}/visible data/{field}', value[1], 2, preserve_existing=True)
         if not imports or not candidates:
             raise ValueError("当前游戏版本的界面结构与翻译工具不兼容。")
         if len({record[2] for matches in imports.values() for record in matches}) != 1:
             raise ValueError("游戏包使用了多个不兼容的界面运行库。")
+        import versus_enums
+        versus_enums.finalize(candidates)
         ordered = sorted(candidates.values(), key=lambda item: (-item.priority, item.context, item.source))
         entries = [candidate.entry() for candidate in ordered]
+        for entry in entries:
+            if entry['key'] == 'renderer/inline display':
+                evidence = set().union(*(values for (tag, source), values in inline_slot_evidence.items()
+                                         if source == entry['source']))
+                description = inline_context.describe(evidence)
+                if description:
+                    entry['context'] += ' • ' + description
         selected = {entry["id"]: candidate for entry, candidate in zip(entries, ordered)}
         context_groups = {group: [sites[key] for key in sorted(sites)] for group, sites in groups.items()}
         offsets = {group: {(item.position, item.source, item.expanded): index for index, item in enumerate(sites)}
@@ -709,12 +1206,35 @@ def scan(folder: str) -> Scan:
             for key, item in selected.items() if item.group in offsets
         }
         return Scan(version, fingerprint, entries, archive,
-                    selected, imports, context_groups, context_positions)
+                    selected, imports, context_groups, context_positions, charge_catalog, suffix_signatures, inline_skeletons | deferred_inline, static_inline_texts)
     except (OSError, KeyError, TypeError, UnicodeError, struct.error, json.JSONDecodeError) as error:
         raise ValueError(f"无法扫描游戏包（{path.name}）：{error}") from error
 
 _RENDERER = r"""
 const exact = new Map(localization.whole);
+const motionAliases = new Map();
+for (const [source, translated] of exact) {
+  if (source.length < 4 || !/^[A-Z]/.test(source)) continue;
+  for (const alias of [source[0].toLowerCase() + source.slice(1), source.toLowerCase()]) {
+    if (alias === source || exact.has(alias)) continue;
+    if (motionAliases.has(alias) && motionAliases.get(alias) !== translated) motionAliases.set(alias, null);
+    else if (!motionAliases.has(alias)) motionAliases.set(alias, translated);
+  }
+}
+// Ri in the motion ruling trims argument text and removes terminal . / ;
+// before lowercasing its first character. Restrict these aliases to that slot.
+const motionArgumentAliases = new Map();
+for (const [source, translation] of exact) {
+  const trimmed = source.trim();
+  const withoutPunctuation = trimmed.replace(/[.;]+$/, '');
+  if (!withoutPunctuation || !/^[A-Z]/.test(withoutPunctuation)) continue;
+  const alias = withoutPunctuation.charAt(0).toLowerCase() + withoutPunctuation.slice(1);
+  const value = withoutPunctuation !== trimmed ? translation.trimEnd().replace(/[.;。；]+$/, '') : translation;
+  if (motionArgumentAliases.has(alias) && motionArgumentAliases.get(alias) !== value) motionArgumentAliases.set(alias, null);
+  else if (!motionArgumentAliases.has(alias)) motionArgumentAliases.set(alias, value);
+}
+const motionPhrases = [...exact.keys(), ...[...motionAliases].filter(([, v]) => v !== null).map(([k]) => k)]
+  .filter(x => x.length >= 4).sort((a,b) => b.length - a.length);
 const attrs = ["alt", "title", "placeholder", "aria-label", "aria-description", "aria-valuetext"];
 const excluded = new Set(["script", "style", "textarea"]);
 const fragment = Symbol.for("react.fragment");
@@ -734,7 +1254,7 @@ for (const rule of localization.templates) {
   index.get(key).push(rule);
 }
 
-function match(value, rule) {
+function match(value, rule, depth) {
   const [pieces, target] = rule;
   const first = pieces[0];
   const last = pieces.at(-1);
@@ -744,17 +1264,83 @@ function match(value, rule) {
   if (limit < cursor) return;
   const values = [];
   for (const following of pieces.slice(1, -1)) {
-    const end = value.indexOf(following, cursor);
+    let end = value.indexOf(following, cursor);
+    // Motion remarks contain several adjacent, space-separated phrases. Prefer
+    // a known complete component so spaces inside it do not split a slot.
+    if (first === 'Granted. ' && pieces[1] === ' lies here: ' && following === ' ') {
+      const known = motionPhrases.find(part => value.startsWith(part, cursor) &&
+        value.startsWith(following, cursor + part.length));
+      if (known) end = cursor + known.length;
+      else if (value.startsWith('Counsel answers that ', cursor)) {
+        const sentenceEnd = value.indexOf('. ', cursor);
+        if (sentenceEnd >= 0) end = sentenceEnd + 1;
+      }
+    }
     if (end < cursor || end + following.length > limit) return;
     values.push(value.slice(cursor, end));
     cursor = end + following.length;
   }
   values.push(value.slice(cursor, limit));
-  return target.map(part => typeof part === "number"
-    ? (exact.get(values[part]) ?? values[part]) : part).join("");
+  const pluralSuffixes = rule[5] || [];
+  if (pluralSuffixes.some(index => !['', 's'].includes(values[index]))) return;
+  const types = rule[4] || [];
+  const validators = {
+    number: /^\d+(?:[,.]\d+)*%?$/,
+    money: /^\$\s*\d+(?:,\d{3})*(?:\.\d+)?$/,
+    date: /^(?:\d{4}-\d{2}-\d{2}|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})$/i,
+    name: /^[A-Z][a-z]+(?: [A-Z][a-z]+)+$/
+  };
+  if (types.length && (types.length !== values.length || types.some((type, i) =>
+      !validators[type] || !validators[type].test(values[i])))) return;
+  // These unit suffixes describe a numeric count, not arbitrary prose.
+  if (pieces.length === 2 && first === "" && /^ (?:days?|months?|items?|grams?)$/i.test(last)
+      && !/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(values[0])) return;
+  if (pieces.length === 2 && first === '' && /^ (?:witness(?:es)? )?still to book\.$/.test(last)
+      && !/^\d+$/.test(values[0])) return;
+  if (pieces.length === 2 && first === 'Due in ' && /^ days?$/.test(last)
+      && !/^\d+$/.test(values[0])) return;
+  if (pieces.length === 3 && first === 'Standard range on this conviction is '
+      && pieces[1] === ' to ' && last === ' months.' && !values.every(v => /^\d+$/.test(v))) return;
+  if (pieces.length === 2 && first === 'Completed ' && last === ''
+      && !/^\d{4}(?:-\d{2}-\d{2}| \d{2} \d{2})$/.test(values[0])) return;
+  if (pieces.length === 2 && first === "" && /^ (?:more referrals? (?:is|are) waiting\.|hours? of today’s schedule (?:is|are) still unallocated\.)$/.test(last)
+      && !/^(?:\d+|AATCOUNTVALUE)$/.test(values[0])) return;
+  // Short, unanchored patterns (such as "{0} for {1}") otherwise
+  // consume unrelated sentences containing the same common connector.
+  if (!first.trim() && !last.trim() && pieces.slice(1, -1).join("").trim().length < 8
+      && values.some(part => part.length > 40 || /[.!?\n]/.test(part))) return;
+  return target.map(part => {
+    if (typeof part !== "number") return part;
+    const captured = values[part];
+    if (typeof __aatDate === 'function') {
+      const date = __aatDate(captured);
+      if (date !== captured) return date;
+    }
+    const motionContext = first === 'Granted. ' || first.startsWith('Denied. ') || first === 'Counsel answers that ';
+    const motionArgument = first === 'Denied. ' && part === 2 &&
+      pieces[1] === ' does not reach ' && pieces[2] === ': counsel contends ' &&
+      pieces[3] === ', and nothing in ';
+    let known = first === 'Objection — ' && last === '.' ? versusExact(captured) :
+      (exact.get(captured) ?? (motionArgument ? motionArgumentAliases.get(captured) :
+        (motionContext ? motionAliases.get(captured) : undefined)));
+    if (motionContext && !motionArgument && known == null && captured.trim() !== captured) {
+      const trimmed = captured.trim();
+      const translation = exact.get(trimmed) ?? motionAliases.get(trimmed);
+      if (translation != null) {
+        const start = captured.indexOf(trimmed);
+        known = captured.slice(0, start) + translation + captured.slice(start + trimmed.length);
+      }
+    }
+    if (known != null) return known;
+    if (motionArgument && motionArgumentAliases.has(captured) && motionArgumentAliases.get(captured) === null) return captured;
+    if (depth < 3 && captured.length < value.length && /[A-Za-z]{2}/.test(captured)) {
+      return template(captured, 1, depth + 1);
+    }
+    return captured;
+  }).join("");
 }
 
-function template(value, mode) {
+function template(value, mode, depth = 0, multilineOnly = false) {
   if (value.length < 3 || value.length > 30000) return value;
   const sets = [head.get(value.slice(0, 2)), tail.get(value.slice(-2))];
   for (const [pivot, rules] of middle) {
@@ -766,7 +1352,10 @@ function template(value, mode) {
     for (const rule of rules) {
       if (best !== null && rule[3] >= best.rank) break;
       if (!(rule[2] & mode)) continue;
-      const result = match(value, rule);
+      if (multilineOnly && !rule[0].some(piece => /[\r\n]/.test(piece))) continue;
+      // Nested matching requires meaningful fixed text to avoid broad captures.
+      if (depth && rule[0].join("").trim().length < 4) continue;
+      const result = match(value, rule, depth);
       if (result !== undefined) {
         best = {rank: rule[3], result};
         break;
@@ -776,7 +1365,7 @@ function template(value, mode) {
   return best === null ? value : best.result;
 }
 
-function localize(value) {
+export function localize(value) {
   if (typeof value !== "string") return value;
   const whole = exact.get(value);
   if (whole !== undefined) return whole;
@@ -785,15 +1374,104 @@ function localize(value) {
     const index = value.indexOf(trimmed);
     return value.slice(0, index) + exact.get(trimmed) + value.slice(index + trimmed.length);
   }
-  return template(value, 1);
+  if (!/[\r\n]/.test(value)) {
+    // A generated witness count may be appended to an otherwise independent
+    // description and followed by a case number. Never capture that prefix.
+    const ending = /^(.*?)(\d+ (?:witness(?:es)? )?still to book\.)(\s*\([A-Z]{1,8}-\d{4}-\d+\))?$/.exec(value);
+    if (ending && (!ending[1] || /[.!?]\s+$/.test(ending[1]))) {
+      const sentence = template(ending[2], 1);
+      if (sentence !== ending[2]) return localize(ending[1]) + sentence + (ending[3] || '');
+    }
+    const complete = template(value, 1);
+    if (complete !== value) return complete;
+    for (const separator of [' · ', ' + ']) {
+      if (value.includes(separator)) {
+        const combined = versusList(value, separator);
+        if (combined !== value) return combined;
+      }
+    }
+    return value;
+  }
+  const complete = template(value, 1, 0, true);
+  if (complete !== value) return complete;
+  return value.split(/(\r\n|\r|\n)/).map(line => {
+    if (!line || /^[\r\n]+$/.test(line)) return line;
+    const parts = /^(\s*)([\s\S]*?)(\s*)$/.exec(line);
+    const text = parts[2];
+    if (!text) return line;
+    return parts[1] + localize(text) + parts[3];
+  }).join("");
 }
 
 function isText(value) {
   return typeof value === "string" || typeof value === "number";
 }
 
+const inlineRules = new Map(localization.inlineRules || []);
+const inlineSkeletons = new Set((localization.inlineSkeletons || []).map(x => JSON.stringify(x)));
+const timelineRules = new Map(localization.timelineRules || []);
+const calendarCategories = new Map(localization.calendarCategories || []);
+function inlineChildren(tag, props) {
+  if (!['p','span','li','h1','h2','h3','h4','h5','h6'].includes(tag) || !Array.isArray(props.children)
+      || props.hidden || props['aria-hidden'] === true || props['aria-hidden'] === 'true'
+      || props.style?.display === 'none' || props.style?.visibility === 'hidden'
+      || /(?:^|\s)(?:hidden|invisible|sr-only)(?:\s|$)/.test(props.className || '')
+      || Object.keys(props).some(k => /^on[A-Z]/.test(k))) return;
+  const slots = [], pieces = [];
+  for (const child of props.children) {
+    if (typeof child === 'string') { pieces.push(child); continue; }
+    if (!child || !['strong','em','b','i','span'].includes(child.type) || !child.props
+        || child.props.hidden || child.props['aria-hidden'] === true || child.props['aria-hidden'] === 'true'
+        || child.props.style?.display === 'none' || child.props.style?.visibility === 'hidden'
+        || /(?:^|\s)(?:hidden|invisible|sr-only)(?:\s|$)/.test(child.props.className || '')
+        || !isText(child.props.children)
+        || Object.keys(child.props).some(k => /^on[A-Z]/.test(k))) return;
+    pieces.push('{' + slots.length + '}'); slots.push(child);
+  }
+  if (!slots.length || slots.length > 4) return;
+  const source = pieces.join('');
+  if (!inlineSkeletons.has(JSON.stringify([tag, source]))) return;
+  if (typeof observeInline === 'function') observeInline(source, tag);
+  const translation = inlineRules.get(source);
+  if (typeof translation !== 'string') {
+    if (typeof captureAllowed === 'undefined') return renderChildren(props.children);
+    const previous = captureAllowed;
+    captureAllowed = false;
+    try { return renderChildren(props.children); }
+    finally { captureAllowed = previous; }
+  }
+  const tokens = translation.match(/\{\d+\}/g) || [];
+  if (tokens.length !== slots.length || slots.some((_,i) => tokens.filter(x => x === '{'+i+'}').length !== 1)) return;
+  return translation.split(/(\{\d+\})/).filter(Boolean).map(part => /^\{\d+\}$/.test(part) ? slots[Number(part.slice(1,-1))] : part);
+}
+
 function renderChildren(children) {
   if (!Array.isArray(children)) return localize(children);
+  // Keep a multiword focus label intact while matching the surrounding layout.
+  if (children.length === 5 && children[0] === 'Focus ' && typeof children[1] === 'string'
+      && children[2] === ' ' && typeof children[3] === 'number' && children[4] === '%') {
+    const marker = 'AATFOCUSLABEL';
+    const source = 'Focus ' + marker + ' ' + children[3] + '%';
+    const result = template(source, 2);
+    if (result !== source && result.includes(marker))
+      return result.replace(marker, () => localize(children[1]));
+  }
+  if (children.length === 2 && typeof children[0] === 'string' && /^[A-Z]{1,8}-\d{4}-\d+$/.test(children[0])
+      && typeof children[1] === 'string' && children[1].startsWith(' - ')) {
+    const tail = children[1].slice(3);
+    if (exact.has(tail)) return [children[0], ' - ' + exact.get(tail)];
+  }
+  // Preserve the strong number element in the end-of-day confirmation.
+  if (children.length === 6 && children[0]?.type === 'strong' && /^\d+$/.test(String(children[0]?.props?.children))
+      && children[1] === ' hour' && (children[2] === '' || children[2] === 's')
+      && children[3] === ' of today’s schedule ' && (children[4] === 'is' || children[4] === 'are')
+      && children[5] === ' still unallocated.') {
+    const marker = 'AATCOUNTVALUE';
+    const original = marker + children.slice(1).join('');
+    const result = template(original, 1);
+    const parts = result.split(marker);
+    if (result !== original && parts.length === 2) return [parts[0], children[0], parts[1]];
+  }
   let changed = false;
   const replacement = [];
   for (let index = 0; index < children.length; index += 1) {
@@ -803,7 +1481,7 @@ function renderChildren(children) {
       while (isText(children[index + 1])) index += 1;
       const group = children.slice(start, index + 1);
       const original = group.join("");
-      const translated = exact.get(original) ?? template(original, 2);
+      const translated = exact.get(original) ?? template(original, 2, 0, /[\r\n]/.test(original));
       if (translated !== original) {
         replacement.push(translated, ...group.slice(1).map(() => ""));
         changed = true;
@@ -835,7 +1513,118 @@ function renderProps(type, props) {
   }
   if (excluded.has(tag) || (props.contentEditable && props.contentEditable !== "false")) return candidate;
   const original = props.children;
-  let localized = renderChildren(original);
+  const classes = typeof props.className === 'string' ? props.className.split(/\s+/) : [];
+  if (tag === 'span' && classes.includes('rounded-full') && classes.includes('text-xs')
+      && classes.includes('bg-[color:var(--color-bg-tertiary)]')
+      && classes.includes('text-[color:var(--color-text-primary)]')
+      && (original === 'other' || original === 'court') && calendarCategories.has(original))
+    return {...candidate, children: calendarCategories.get(original)};
+  if (classes.includes('timeline-meta-item') && Array.isArray(original)) {
+    const translated = timelineRules.get('Court record');
+    if (translated && original.includes('COURT_RECORD'))
+      return {...candidate, children: original.map(x => x === 'COURT_RECORD' ? translated : x)};
+  }
+  if (tag === 'span' && /(?:^|\s)timeline-entry-icon(?:\s|$)/.test(props.className || '') && typeof original === 'string') {
+    const icons = {pin:'📌', gavel:'⚖', calendar:'📅', document:'📄', file:'📄',
+      clock:'◷', check:'✓', warning:'⚠', alert:'⚠', arrest:'⛓', courthouse:'🏛',
+      forensic:'🔬', handshake:'🤝', question:'?', scales:'⚖', search:'🔍', witness:'👤'};
+    if (Object.hasOwn(icons, original)) return {...candidate, children: icons[original]};
+  }
+  // Commas and semicolons are only list separators at these verified display
+  // sites; elsewhere they may be part of names, addresses or prose.
+  const commaList = typeof original === 'string' && original.includes(', ') &&
+    ((tag === 'div' && classes.includes('trialview-modal__charges')) ||
+     (tag === 'p' && props.className === 'text-slate-200'));
+  const semiList = tag === 'p' && classes.includes('court-appearance-planner__eyebrow') &&
+    Array.isArray(original) && original.some(part => typeof part === 'string' && part.includes('; '));
+  let localized;
+  if ((commaList || semiList) && typeof captureAllowed !== 'undefined') {
+    // Capture the verified components below, never the joined header or case ID.
+    const previous = captureAllowed;
+    captureAllowed = false;
+    try { localized = inlineChildren(tag, props) ?? renderChildren(original); }
+    finally { captureAllowed = previous; }
+  } else {
+    localized = inlineChildren(tag, props) ?? renderChildren(original);
+  }
+  if (commaList && localized === original) {
+    const value = versusList(original, ', ');
+    if (value !== original) localized = value;
+    if (typeof observeCombined === 'function' && typeof captureAllowed !== 'undefined' && captureAllowed)
+      observeCombined(original, value, tag, [', ']);
+  }
+  if (semiList && localized === original) {
+    const values = original.map(part => typeof part === 'string' && part.includes('; ') ? versusList(part, '; ') : part);
+    if (values.some((part, index) => part !== original[index])) localized = values;
+    if (typeof observeCombined === 'function' && typeof captureAllowed !== 'undefined' && captureAllowed)
+      original.forEach((part, index) => observeCombined(part, values[index], tag, ['; ']));
+  }
+  if (tag === 'p' && typeof original === 'string') {
+    const outcome = versusOutcome(original);
+    if (outcome !== original) localized = outcome;
+  }
+  if (tag === 'li' && Array.isArray(original)) {
+    const outcome = original.map(part => typeof part === 'string' ? versusOutcome(part) : part);
+    if (outcome.some((part, index) => part !== original[index])) localized = outcome;
+  }
+  if (tag === 'p' && classes.includes('text-sm') && classes.includes('text-[var(--color-text-primary)]')
+      && classes.includes('leading-relaxed') && classes.includes('mb-4') && typeof original === 'string') {
+    const statement = versusStatement(original);
+    if (statement !== original) localized = statement;
+  }
+  if (classes.includes('task-item-category') && Array.isArray(original)) {
+    const names = {INVESTIGATION:'Investigation', DISCOVERY:'Discovery', ADMINISTRATIVE:'Administrative'};
+    localized = original.map(child => typeof child === 'string' && Object.hasOwn(names, child) && exact.has(names[child])
+      ? exact.get(names[child]) : child);
+  }
+  if (classes.includes('task-item-title') && typeof original === 'string' && !exact.has(original)) {
+    const task = /^(Review and disclose|Review): ([\s\S]+)$/.exec(original);
+    if (task) {
+      let evidence = exact.get(task[2]);
+      const truncated = /^(.*?)(\.\.\.|…)$/.exec(task[2]);
+      if (evidence === undefined && truncated && truncated[1].length >= 25) {
+        const matches = new Set();
+        for (const [source, translation] of exact) {
+          if (source.startsWith(truncated[1])) matches.add(translation);
+          if (matches.size > 1) break;
+        }
+        if (matches.size === 1) evidence = [...matches][0] + truncated[2];
+      }
+      const selected = (head.get('Re') || []).find(rule => rule[0].length === 2 && rule[0][0] === task[1] + ': ' && rule[0][1] === '');
+      const marker = 'AATEVIDENCEMARKER';
+      const translated = selected && match(task[1] + ': ' + marker, selected, 0);
+      if (translated && translated.includes(marker))
+        localized = translated.replace(marker, () => evidence ?? task[2]);
+      else if (exact.has(task[1]))
+        localized = exact.get(task[1]) + ': ' + (evidence ?? task[2]);
+    }
+  }
+  if (classes.includes('timeline-entry-title') && typeof original === 'string' && original.startsWith('Planner: ')) {
+    const rule = timelineRules.get('Planner: {0}');
+    if (rule && localize(original) === original) localized = rule.replace('{0}', () => localize(original.slice(9)));
+  }
+  const calendarDescription = tag === 'div' && classes.includes('text-xs') && classes.includes('text-[color:var(--color-text-secondary)]');
+  if ((classes.includes('timeline-entry-description') || calendarDescription) && typeof localized === 'string') {
+    localized = localized.replace(/(?<![A-Za-z0-9])(\d+ (?:witness(?:es)? )?still to book)[.。]/g,
+      (whole, sentence) => { const result = template(sentence + '.', 1); return result === sentence + '.' ? whole : result; });
+    const rule = timelineRules.get('Updated {0}');
+    if (rule) localized = localized.replace(/\bUpdated (\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?)(?![\w-])/g,
+      (_, date) => rule.replace('{0}', () => date));
+  }
+  if (tag === 'li' && Array.isArray(original) && Array.isArray(localized)
+      && original.some(part => typeof part === 'string' && part.startsWith('To convict, each of the following must be proved beyond a reasonable doubt: '))) {
+    const parts = localized.map(part => typeof part === 'string' ? juryElements(part) : part);
+    if (parts.some((part, index) => part !== localized[index])) localized = parts;
+  }
+  if (['p','span','div','li','h1','h2','h3','h4','h5','h6'].includes(tag)
+      && !['textbox','searchbox','combobox'].includes(props.role)
+      && !Object.keys(props).some(key => /^on[A-Z]/.test(key))) {
+    if (typeof localized === 'string') localized = quotedDisplay(localized);
+    else if (Array.isArray(localized)) {
+      const parts = localized.map(part => typeof part === 'string' ? quotedDisplay(part) : part);
+      if (parts.some((part, index) => part !== localized[index])) localized = parts;
+    }
+  }
   if (localized !== original) {
     if (tag === "option" && props.value == null) {
       if (typeof original === "string") {
@@ -858,19 +1647,56 @@ function translated(factory) {
 }
 
 export const j = {...originalRuntime, jsx: translated(originalRuntime.jsx), jsxs: translated(originalRuntime.jsxs)};
+export {versusEnum};
 """
 
 
-def _localization(import_path: str, translated: list[tuple[_Candidate, str]]) -> bytes:
+def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *, observations=None, catalog=None, target='en', plural_suffixes=None, inline_skeletons=(), static_inline_texts=()) -> bytes:
+    import versus_outcome
     whole = {}
     patterns = []
+    inline_rules = {}
+    timeline_rules = {}
+    calendar_categories = {}
+    versus_rules = {}
+    versus_enums = {}
+    inline_sources = {source for _, source in inline_skeletons}
     line_aliases = {}
     for item, value in translated:
+        enum_prefix = 'renderer/VersusApp/visible enum/'
+        if item.key.startswith(enum_prefix):
+            versus_enums[item.key[len(enum_prefix):] + '\0' + item.source] = value
+            continue
+        if item.source in (*versus_outcome.VERDICTS, versus_outcome.APPEAL):
+            versus_rules[item.source] = value
+        if item.source in {'The State charges {0} with {1} in {2}. The defendant has entered a plea of not guilty and the matter is set for trial.',
+                           'The State relies principally on {0}.', '{0} and {1}'}:
+            versus_rules[item.source] = value
+        if item.key == 'renderer/VersusApp/generated case file':
+            continue
+        if item.source in {'other', 'court'}:
+            calendar_categories[item.source] = value
+        if item.key == 'renderer/calendar category':
+            continue
+        if item.source in {'Court record', 'Planner: {0}', 'Updated {0}'}:
+            timeline_rules[item.source] = value
+        if item.key == 'renderer/timeline display':
+            continue
+        if item.variable_types and all(x == 'inline' for x in item.variable_types):
+            inline_rules[item.source] = value
+            continue
+        if item.source in inline_sources and item.expanded and item.source not in inline_rules:
+            inline_rules[item.source] = value
         if item.expanded:
             pieces = _PLACEHOLDER.split(item.source)
             tokens = re.split(r"(\{\d+\})", value)
             rendered = [int(part[1:-1]) if _PLACEHOLDER.fullmatch(part) else part for part in tokens]
-            patterns.append((pieces, rendered, item.modes))
+            slots = (plural_suffixes or {}).get(item.source) or ()
+            if not target.lower().startswith('zh'):
+                slots = ()
+            if slots:
+                rendered = ['' if isinstance(part, int) and part in slots else part for part in rendered]
+            patterns.append((pieces, rendered, item.modes, item.variable_types, slots))
         else:
             whole[item.source] = value
             if item.source != item.source.strip():
@@ -887,15 +1713,71 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]]) ->
     for original, replacement in line_aliases.items():
         if replacement:
             whole.setdefault(original, replacement)
-    patterns.sort(key=lambda rule: -sum(len(fragment) for fragment in rule[0]))
-    patterns = [(*rule, rank) for rank, rule in enumerate(patterns)]
+    patterns.sort(key=lambda rule: (-sum(len(fragment) for fragment in rule[0]), len(rule[0])))
+    patterns = [(rule[0], rule[1], rule[2], rank, rule[3], rule[4]) for rank, rule in enumerate(patterns)]
     renderer = (
         f'import {{j as originalRuntime}} from {json.dumps(import_path)};\n'
         f'export * from {json.dumps(import_path)};\n'
     ).encode("utf-8")
-    return renderer + b"const localization = " + _json_bytes({
-        "whole": list(whole.items()), "templates": patterns,
-    }) + b";\n" + _RENDERER.encode("utf-8")
+    import jury_elements
+    payload = {"whole": list(whole.items()), "templates": patterns, "inlineRules": list(inline_rules.items()), "inlineSkeletons": list(inline_skeletons), "timelineRules": list(timeline_rules.items()), "calendarCategories": list(calendar_categories.items()), "versusRules": list(versus_rules.items()), "versusEnums": list(versus_enums.items()), "juryElementRules": jury_elements.aliases(translated)}
+    body = _RENDERER
+    import versus_display
+    import versus_enums as versus_enums_module
+    import quoted_display
+    body = jury_elements.RENDERER + quoted_display.RENDERER + versus_enums_module.RENDERER + versus_display.RENDERER + versus_outcome.RENDERER + body
+    if target.lower().startswith('zh'):
+        import live_extra
+        body = live_extra.DATE_RENDERER + body
+        body = body.replace('  const whole = exact.get(value);', '  const date = __aatDate(value);\n  if (date !== value) return date;\n  const court = __aatCourtToday(value);\n  if (court !== value) return court;\n  const whole = exact.get(value);', 1)
+    if observations is not None:
+        payload['staticInlineTexts'] = sorted(static_inline_texts)
+        payload['staticCombinedTexts'] = sorted({item.source for item in observations
+                                                  if not item.expanded and not item.key.startswith('runtime/')})
+        payload['staticInlineTemplates'] = sorted({item.source for item in observations
+                                                   if item.expanded and not item.key.startswith('runtime/')
+                                                   and 'inline' not in item.variable_types})
+        translated_ids = {item.entry()["id"] for item, _ in translated}
+        payload["translatedSources"] = [item.source for item, _ in translated if not item.expanded]
+        payload["observations"] = sorted(
+            [(item.source, _PLACEHOLDER.split(item.source), item.entry()["id"] in translated_ids, item.variable_types)
+             for item in observations if item.expanded],
+            key=lambda item: -sum(map(len, item[1])))
+        body = body.replace('export function localize(value) {', 'function localizeCore(value) {')
+        body = body.replace('function isText(value) {',
+            'export function localize(value) { const result = localizeCore(value); if (captureAllowed) observe(value, result, captureContext); return result; }\nfunction isText(value) {')
+        body = body.replace('function renderProps(type, props) {', 'function renderPropsCore(type, props) {')
+        body = body.replace('function translated(factory) {', r'''function renderProps(type, props) {
+  const oldAllowed = captureAllowed, oldContext = captureContext;
+  captureAllowed = !(["input", "textarea", "select", "button", "a"].includes(type) || props?.contentEditable
+    || props?.hidden || props?.['aria-hidden'] === true || props?.['aria-hidden'] === 'true'
+    || props?.style?.display === 'none' || props?.style?.visibility === 'hidden'
+    || /(?:^|\s)(?:hidden|invisible|sr-only)(?:\s|$)/.test(props?.className || '')
+    || Object.keys(props || {}).some(k => /^on[A-Z]/.test(k)));
+  captureContext = typeof type === "string" && /^[a-z][a-z0-9-]{0,31}$/i.test(type) ? type : undefined;
+  try { return renderPropsCore(type, props); } finally { captureAllowed = oldAllowed; captureContext = oldContext; }
+}
+function translated(factory) {''')
+        body = body.replace('      if (translated !== original) {',
+            '      if (captureAllowed && translated !== original) observe(original, translated, captureContext);\n      if (translated !== original) {', 1)
+        body = body.replace('      for (const part of group) {', '''      if (captureAllowed && group.every(part => localizeCore(part) === part)) {
+        observe(original, original, captureContext);
+        replacement.push(...group);
+        continue;
+      }
+      for (const part of group) {''', 1)
+        body = runtime_patch.RENDERER + body
+    body += '\nexport function searchLocalize(value) { return ' + ('localizeCore(value)' if observations is not None else 'localize(value)') + '; }\n'
+    body += glossary_patch.javascript(target)
+    if catalog:
+        import charge_ui
+        by_source = defaultdict(set)
+        for item, value in translated:
+            if not item.expanded:
+                by_source[item.source].add(value.strip())
+        options = [{**item, 'translation': next(iter(by_source[item['name']])) if len(by_source[item['name']]) == 1 else ''} for item in catalog]
+        body += charge_ui.javascript(options, target)
+    return renderer + b"const localization = " + _json_bytes(payload) + b";\n" + body.encode("utf-8")
 
 
 def _fallback_fonts(locale: str) -> str:
@@ -959,7 +1841,37 @@ def _prepare_translations(scanned: Scan, translations: dict[str, str]) -> list[t
     return prepared
 
 
-def build(scanned: Scan, translations: dict[str, str], target: str, output: str) -> int:
+def _tutorial_dom_text(data: bytes, name: str) -> bytes:
+    """Localize the tutorial's imperative callout text without changing its data."""
+    if not re.fullmatch(r"InteractiveTutorial-[\w-]+\.js", name.rsplit("/", 1)[-1]):
+        return data
+    root = _parse(data, name).root_node
+    identifiers = {_name(node, data) for node in _walk(root) if node.type == "identifier"}
+    alias = "__attorneyLocalize"
+    while alias in identifiers:
+        alias += "_"
+    edits = []
+    for node in _walk(root):
+        if node.type != "assignment_expression":
+            continue
+        left = node.child_by_field_name("left")
+        right = node.child_by_field_name("right")
+        if (left is None or right is None or left.type != "member_expression"
+                or _name(left.child_by_field_name("property"), data) != "textContent"):
+            continue
+        owner = left.child_by_field_name("object")
+        if (owner is None or owner.type != "member_expression"
+                or _name(owner.child_by_field_name("property"), data) != "current"):
+            continue
+        edits.append((right.start_byte, right.end_byte))
+    if not edits:
+        return data
+    for start, end in sorted(edits, reverse=True):
+        data = data[:start] + alias.encode() + b"(" + data[start:end] + b")" + data[end:]
+    return (f'import {{localize as {alias}}} from "./{_FACADE_NAME}";\n'.encode() + data)
+
+
+def build(scanned: Scan, translations: dict[str, str], target: str, output: str, *, collect_runtime: bool = False) -> int:
     """Create a validated new ASAR containing the translated presentation layer."""
     if not isinstance(target, str) or not _LOCALE.fullmatch(target):
         raise ValueError("目标语言代码无效。")
@@ -975,15 +1887,38 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str)
         if _fingerprint(archive.path) != scanned.fingerprint:
             raise ValueError("游戏包在扫描后已发生改变。请重新扫描。")
         vendor = next(iter(scanned._imports.values()))[0][2]
-        facade = _localization(vendor, prepared)
+        facade = _localization(vendor, prepared, observations=list(scanned._candidates.values()) if collect_runtime else None,
+                               catalog=scanned._charge_catalog, target=target, plural_suffixes=scanned._plural_suffixes,
+                               inline_skeletons=scanned._inline_skeletons, static_inline_texts=scanned._static_inline_texts)
         _parse(facade, _FACADE)
         replacements[_FACADE] = facade
         fonts = _fallback_fonts(target)
         with archive.path.open("rb") as file:
+            if collect_runtime:
+                main, preload = runtime_patch.patches(archive.read(file, 'electron-main.js'), archive.read(file, 'preload.js'), scanned.fingerprint, target)
+                _parse(main, 'electron-main.js')
+                _parse(preload, 'preload.js')
+                replacements['electron-main.js'] = main
+                replacements['preload.js'] = preload
             for name, matches in scanned._imports.items():
                 data = archive.read(file, name)
+                aliases, _ = _jsx_imports(_parse(data, name).root_node, data)
                 for start, end, _ in sorted(matches, reverse=True):
                     data = data[:start] + json.dumps(f"./{_FACADE_NAME}").encode("ascii") + data[end:]
+                if scanned._charge_catalog:
+                    try:
+                        data = charge_patch.patch(data, name, _parse, _walk, _name, _raw,
+                                                  lambda root, source: (aliases, []), _jsx_parts, _FACADE_NAME)
+                    except ValueError:
+                        pass  # Unknown game structure: retain the original charge control.
+                import search_patch
+                data = search_patch.patch(data, name, _FACADE_NAME)
+                import trial_input
+                data = trial_input.patch(data, name, target)
+                import versus_enums
+                data = versus_enums.patch(data, name)
+                data = glossary_patch.patch(data, name, _FACADE_NAME)
+                data = _tutorial_dom_text(data, name)
                 _parse(data, name)
                 replacements[name] = data
             html = archive.read(file, _HTML)

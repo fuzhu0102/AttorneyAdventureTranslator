@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
-    QTableView, QToolButton, QToolTip, QVBoxLayout, QWidget,
+    QTableView, QTableWidget, QTableWidgetItem, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 import backend
@@ -37,7 +37,7 @@ from version import APP_VERSION
 APP_NAME = "Attorney Adventure Translator"
 SUBSCRIPTION = "ChatGPT Subscription"
 USAGE_URL = "https://chatgpt.com/settings/usage"
-WORK_JOBS = ("翻译文本", "复核译文")
+WORK_JOBS = ("翻译文本", "复核译文", "Batch 翻译")
 LANGUAGES = (
     ("简体中文", "zh-CN"), ("繁体中文", "zh-TW"), ("日本语", "ja"), ("韩语", "ko"),
     ("英语", "en"), ("法语", "fr"), ("德语", "de"), ("西班牙语", "es"),
@@ -159,6 +159,13 @@ def normalize_profile(source: object) -> dict:
     normalized["review_prompt"] = engine.DEFAULT_REVIEW_PROMPT if review_prompt in review_defaults else review_prompt
     normalized["glossary"] = profile_text(source.get("glossary"))
     return normalized
+
+
+def model_profile(source: object) -> dict:
+    profile = normalize_profile(source)
+    for name in ("prompt", "review_prompt", "glossary"):
+        profile.pop(name, None)
+    return profile
 
 
 def commit_profile_credentials(profile: dict) -> dict:
@@ -504,6 +511,52 @@ class ReviewTable(QAbstractTableModel):
         else:
             text = str(suggestion.get(key) or "")
         return tooltip_html(text) if role == Qt.ItemDataRole.ToolTipRole else text
+
+
+class RunLogDialog(QDialog):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setWindowTitle(tr("运行日志"))
+        self.resize(760, 480)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label(tr("运行日志"), "CardTitle"))
+        layout.addWidget(label(tr("仅显示程序记录的安全诊断信息。"), "Body", wrap=True))
+        self.content = QPlainTextEdit()
+        self.content.setReadOnly(True)
+        self.content.setAccessibleName(tr("运行日志"))
+        layout.addWidget(self.content)
+        self.status = label("", "Body", wrap=True)
+        layout.addWidget(self.status)
+        self.copy_button = button(tr("复制日志"), self.copy_log)
+        layout.addLayout(row(button(tr("刷新"), self.reload), button(tr("打开日志目录"), self.open_folder), self.copy_button, 1, button(tr("关闭"), self.accept)))
+        self.reload()
+
+    def reload(self) -> None:
+        try:
+            import run_log
+            import run_log_format
+            raw = run_log.recent()
+            text = run_log_format.format_recent(raw, getattr(self.parent(), 'ui_language', 'zh-CN')) if isinstance(raw, str) else ''
+        except Exception:
+            text = ''
+        self.content.setPlainText(text)
+        self.status.setText(tr("暂无可用日志。" if not text else "显示最近的运行日志。"))
+        self.copy_button.setEnabled(bool(text))
+
+    def copy_log(self) -> None:
+        text = self.content.toPlainText()
+        if text:
+            QApplication.clipboard().setText(text)
+            self.status.setText(tr("日志已复制。"))
+
+    def open_folder(self) -> None:
+        try:
+            import run_log
+            path = run_log.directory()
+            if not path.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                raise OSError
+        except Exception:
+            self.status.setText(tr("日志目录尚不可用。"))
 
 
 class ReviewSuggestions(QDialog):
@@ -941,13 +994,19 @@ class Window(QMainWindow):
         available = self.screen().availableGeometry()
         self.resize(min(1160, available.width() - 24), min(810, available.height() - 44))
         loaded_settings = backend.load_settings()
-        self.settings = loaded_settings if isinstance(loaded_settings, dict) else {}
+        import prompt_profiles
+        self.settings = prompt_profiles.migrate(loaded_settings if isinstance(loaded_settings, dict) else {})
         self.ui_language = "en" if self.settings.get("ui_language") == "en" else "zh-CN"
         set_language(QApplication.instance(), self.ui_language)
         loaded_profiles = self.settings.get("profiles")
         if not isinstance(loaded_profiles, dict) or not loaded_profiles:
             loaded_profiles = {"默认": {}}
-        self.profiles = {name: normalize_profile(profile) for name, profile in loaded_profiles.items()}
+        self.profiles = {name: model_profile(profile) for name, profile in loaded_profiles.items()}
+        self.prompt_profiles = deepcopy(self.settings["prompt_profiles"])
+        self._saved_prompt_profiles = deepcopy(self.prompt_profiles)
+        self.prompt_profile_name = self.settings["active_prompt_profile"]
+        self._saved_prompt_profile_name = self.prompt_profile_name
+        self._loading_prompt_profile = False
         self._saved_profiles = deepcopy(self.profiles)
         self._loading_profile = False
         active_profile = self.settings.get("active_profile")
@@ -970,6 +1029,9 @@ class Window(QMainWindow):
         self._eta_timer.setInterval(1000)
         self._eta_timer.timeout.connect(self.refresh_eta)
         self._recommend_review = False
+        self._runtime_rows = []
+        self._runtime_near_limit = False
+        self._runtime_collect = bool(self.settings.get("collect_runtime", False))
         self._subscription_wait = None
         self.initialize_interface()
         if auto_start:
@@ -988,15 +1050,20 @@ class Window(QMainWindow):
         self.build_workspace()
         self.build_memory()
         self.build_settings()
+        self.build_runtime()
         self.set_profile_items()
         self.load_profile()
+        self.set_prompt_profile_items()
+        self.load_prompt_profile()
         self.set_target(str(self.settings.get("target") or "zh-CN"))
         self.folder.setText(str(self.settings.get("game_folder") or ""))
+        self.refresh_runtime_save_status()
         self.refresh()
 
     def change_language(self, code: str) -> None:
         if code == self.ui_language or self._worker is not None:
             return
+        self._runtime_collect = self.runtime_collect.isChecked()
         page = self.stack.currentIndex()
         search, state = self.search.text(), self.filter.currentData()
         selected_ids = {entry["id"] for entry in self.selected_memory_entries()}
@@ -1004,6 +1071,7 @@ class Window(QMainWindow):
         progress = self._progress_state
         bar = self.progress_bar.maximum(), self.progress_bar.value()
         self.profiles[self.profile_name] = self.draft_profile()
+        self.prompt_profiles[self.prompt_profile_name] = self.draft_prompt_profile()
         self.ui_language = code
         set_language(QApplication.instance(), code)
         old = self.takeCentralWidget()
@@ -1044,7 +1112,7 @@ class Window(QMainWindow):
         layout.addWidget(label("Attorney Adventure", "BrandDetail"))
         layout.addSpacing(22)
         self.nav_buttons = []
-        for index, title in enumerate((tr("翻译工作台"), tr("译文库"), tr("服务与设置"))):
+        for index, title in enumerate((tr("翻译工作台"), tr("译文库"), tr("服务与设置"), tr("漏译收集"))):
             action = lambda checked=False, page=index: self.change_page(page)
             item = button(title, action)
             item.setCheckable(True)
@@ -1142,6 +1210,10 @@ class Window(QMainWindow):
         layout.addWidget(self.usage_display)
         self.estimate = label("", "Body", wrap=True)
         layout.addWidget(self.estimate)
+        self.runtime_summary = label("", "Body", wrap=True)
+        layout.addWidget(self.runtime_summary)
+        self.run_log_button = button(tr("运行日志…"), self.show_run_log)
+        layout.addLayout(row(with_help(self.run_log_button, "运行日志…"), 1))
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedHeight(8)
@@ -1156,10 +1228,17 @@ class Window(QMainWindow):
         layout.addWidget(self.progress_bar)
         layout.addLayout(row(self.progress_message, self.eta_display))
         self.translate_button = button(tr("开始翻译"), self.translate, primary=True)
+        self.retranslate_all_button = button(tr("重译全部未锁定条目…"), self.retranslate_all)
+        self.batch_button = button(tr("Batch 异步翻译…"), self.batch_translation)
+        self.batch_force_button = button(tr("Batch 重译全部…"), lambda: self.batch_translation(force=True))
+        self.batch_forget_button = button(tr("忘记本地任务…"), self.forget_batch)
         self.resume_button = button(tr("继续上次翻译"), self.resume_translation)
         self.cancel_button = button(tr("暂停翻译"), self.cancel_translation)
         self.resume_control = with_help(self.resume_button, "继续上次翻译")
         layout.addLayout(row(with_help(self.translate_button, "开始翻译"), self.resume_control, self.cancel_button, 1))
+        layout.addLayout(row(with_help(self.retranslate_all_button, "重译全部未锁定条目…"), 1))
+        layout.addLayout(row(with_help(self.batch_button, "Batch 异步翻译…"), self.batch_force_button, 1))
+        layout.addLayout(row(self.batch_forget_button, 1))
         self.review_button = button(tr("开始复核"), self.review)
         self.review_suggestions_button = button(tr("查看复核建议…"), self.show_review_suggestions)
         layout.addLayout(row(with_help(self.review_button, "开始复核"), with_help(self.review_suggestions_button, "查看复核建议…"), 1))
@@ -1242,14 +1321,161 @@ class Window(QMainWindow):
         self.filter.currentIndexChanged.connect(self.filter_memory)
         page.addWidget(panel, 1)
 
+    def build_runtime(self) -> None:
+        page = self.page(tr("漏译收集"), tr("查看游戏运行时收集的未匹配文本；检查后可加入翻译。"))
+        panel, layout = card(tr("漏译记录"))
+        self.runtime_collect = QCheckBox(tr("在游戏中收集漏译（默认关闭）"))
+        self.runtime_collect.setChecked(self._runtime_collect)
+        self.runtime_collect.toggled.connect(self.runtime_collect_changed)
+        self.runtime_save_status = label("", "ProfileStatus")
+        self.runtime_save_button = button(tr("保存设置和模型方案"), self.save_clicked)
+        layout.addLayout(row(with_help(self.runtime_collect, "在游戏中收集漏译（默认关闭）"), self.runtime_save_status, self.runtime_save_button, 1))
+        self.runtime_limit_notice = label(tr("日志接近 8 MiB 上限，达到上限后会停止写入。关闭游戏、读取并确认记录后，可自行移出日志归档，再继续收集。"), "Body", wrap=True)
+        self.runtime_limit_notice.setVisible(self._runtime_near_limit)
+        layout.addWidget(self.runtime_limit_notice)
+        self.runtime_read = button(tr("读取并分析记录"), self.read_runtime)
+        layout.addLayout(row(with_help(self.runtime_read, "读取并分析记录"), 1))
+        self.runtime_search = QLineEdit()
+        self.runtime_search.setPlaceholderText(tr("搜索原文、样本或上下文"))
+        self.runtime_filter = QComboBox()
+        for title, value in (("全部分类", "all"), ("文本", "text"), ("模板", "template"), ("跨控件模板", "slot"), ("变量", "variable"), ("匹配失败", "failed"), ("疑似模板", "suspect"), ("已忽略", "ignored")):
+            self.runtime_filter.addItem(tr(title), value)
+        self.runtime_search.textChanged.connect(self.render_runtime)
+        self.runtime_filter.currentIndexChanged.connect(self.render_runtime)
+        layout.addLayout(row(self.runtime_search, self.runtime_filter))
+        self.runtime_table = QTableWidget(0, 4)
+        self.runtime_table.setHorizontalHeaderLabels([tr("分类"), tr("次数"), tr("状态"), tr("原文")])
+        self.runtime_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.runtime_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.runtime_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.runtime_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.runtime_table.setMinimumHeight(230)
+        self.runtime_table.itemSelectionChanged.connect(self.runtime_selection_changed)
+        layout.addWidget(self.runtime_table)
+        self.runtime_detail = QPlainTextEdit()
+        self.runtime_detail.setReadOnly(True)
+        self.runtime_detail.setPlaceholderText(tr("选择记录以查看样本与匹配失败诊断。"))
+        self.runtime_detail.setMaximumHeight(150)
+        layout.addWidget(self.runtime_detail)
+        self.runtime_ignore_button = button(tr("忽略选中"), lambda: self.ignore_runtime(True))
+        self.runtime_restore_button = button(tr("恢复选中"), lambda: self.ignore_runtime(False))
+        self.runtime_add_button = button(tr("加入翻译…"), self.add_runtime)
+        layout.addLayout(row(self.runtime_ignore_button, self.runtime_restore_button, with_help(self.runtime_add_button, "加入翻译…"), 1))
+        page.addWidget(panel)
+        page.addStretch(1)
+
+    def runtime_collect_changed(self, checked: bool) -> None:
+        self._runtime_collect = checked
+        self.refresh_runtime_save_status()
+
+    def refresh_runtime_save_status(self) -> None:
+        dirty = self._runtime_collect != bool(self.settings.get("collect_runtime", False))
+        self.runtime_save_status.setText(tr("·未保存" if dirty else "·已保存"))
+        self.runtime_save_status.setProperty("state", "dirty" if dirty else "saved")
+        self.runtime_save_status.style().unpolish(self.runtime_save_status)
+        self.runtime_save_status.style().polish(self.runtime_save_status)
+
+    def read_runtime(self) -> None:
+        if self._worker is not None or not self.project_matches():
+            return
+        project = self.project
+        self.start_job("读取漏译记录", lambda job: (project.runtime_items(refresh=True), project.runtime_log_near_limit()), self.runtime_read_complete)
+
+    def runtime_read_complete(self, result) -> None:
+        rows, near_limit = result
+        self._runtime_near_limit = bool(near_limit)
+        self.runtime_limit_notice.setVisible(self._runtime_near_limit)
+        self.runtime_loaded(rows)
+
+    def runtime_loaded(self, rows) -> None:
+        self._runtime_rows = list(rows)
+        self.render_runtime()
+        self.refresh()
+
+    def render_runtime(self, *args) -> None:
+        if not hasattr(self, "runtime_table"):
+            return
+        query = self.runtime_search.text().strip().casefold()
+        category = self.runtime_filter.currentData()
+        rows = [item for item in self._runtime_rows if (category == "all" or
+                (category == "ignored" and item.get("status") == "ignored") or
+                (category == item.get("kind") and item.get("status") != "ignored")) and
+                (not query or query in " ".join([str(item.get("source", "")), str(item.get("context", "")),
+                                                  *map(str, item.get("samples", []))]).casefold())]
+        rows.sort(key=lambda item: (-int(item.get("count", 0)), str(item.get("source", ""))))
+        self.runtime_table.clearSelection()
+        self.runtime_table.setRowCount(0)
+        self.runtime_table.setRowCount(len(rows))
+        for index, item in enumerate(rows):
+            for column, value in enumerate((tr({"text":"文本", "template":"模板", "slot":"跨控件模板", "variable":"变量", "failed":"匹配失败", "suspect":"疑似模板"}.get(item.get("kind"), "文本")), str(item.get("count", 0)), tr({"new":"新记录", "ignored":"已忽略", "pending":"待翻译", "translated":"已翻译"}.get(item.get("status"), "新记录")), str(item.get("source", "")))):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, item)
+                self.runtime_table.setItem(index, column, cell)
+        self.runtime_selection_changed()
+
+    def selected_runtime(self) -> list[dict]:
+        return [self.runtime_table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+                for index in self.runtime_table.selectionModel().selectedRows()]
+
+    def runtime_selection_changed(self) -> None:
+        selected = self.selected_runtime()
+        if selected:
+            item = selected[0]
+            details = [tr("上下文") + ": " + str(item.get("context", "")), tr("样本") + ":"] + list(map(str, item.get("samples", [])))
+            if item.get("kind") == "failed":
+                details.append(tr("匹配失败：请核对原文、样本和模板占位符。"))
+                entry = self.project.by_id.get(item.get("entry_id"), {}) if self.project_matches() else {}
+                details.append(tr("现有译文") + ": " + str(entry.get("translation", "")))
+            if item.get("kind") == "slot":
+                details.append(tr("跨控件模板：占位符代表界面中的元素，译文须保留所有占位符。"))
+            if item.get("kind") == "suspect":
+                details.append(tr("疑似模板：加入前请人工检查变量和占位符。"))
+            self.runtime_detail.setPlainText("\n".join(details))
+        else:
+            self.runtime_detail.clear()
+        ready = bool(selected) and self.project_matches() and self._worker is None
+        self.runtime_ignore_button.setEnabled(ready and any(x.get("status") == "new" for x in selected))
+        self.runtime_restore_button.setEnabled(ready and any(x.get("status") == "ignored" for x in selected))
+        self.runtime_add_button.setEnabled(ready and any(x.get("kind") != "failed" and x.get("status") in ("new", "pending") for x in selected))
+
+    def ignore_runtime(self, ignored: bool) -> None:
+        if self._worker is not None or not self.project_matches():
+            return
+        ids = {x["id"] for x in self.selected_runtime() if x.get("status") == ("new" if ignored else "ignored")}
+        if ids:
+            self.project.runtime_ignore(ids, ignored=ignored)
+            self.runtime_loaded(self.project.runtime_items())
+
+    def add_runtime(self) -> None:
+        if self._worker is not None or not self.project_matches():
+            return
+        selected = [x for x in self.selected_runtime() if x.get("status") in ("new", "pending") and x.get("kind") != "failed"]
+        if not selected:
+            return
+        if any(x.get("kind") == "suspect" and x.get("status") == "new" for x in selected) and not confirm(self, tr("确认疑似模板"), tr("所选内容包含疑似模板。请先检查样本、变量和占位符；确认已检查并继续？"), tr("确认并加入")):
+            return
+        new_ids = {x["id"] for x in selected if x.get("status") == "new"}
+        ids = self.project.runtime_add(new_ids) if new_ids else set()
+        ids.update(x.get("entry_id") for x in selected if x.get("status") == "pending" and x.get("entry_id"))
+        self.runtime_loaded(self.project.runtime_items())
+        self.refresh(reload_memory=True)
+        eligible = {x["id"] for x in self.project.entries if x["id"] in ids and not x.get("locked") and not x.get("translation")}
+        if not eligible:
+            return
+        if self.project.batch_pending():
+            offer_error(self, tr("存在 Batch 任务"), tr("请先查收或忘记本地 Batch 任务，以免重复收费。"))
+            return
+        if confirm(self, tr("翻译新加入的条目"), tr("将所选的 {count:,} 条未锁定且未翻译文本交给当前所选服务处理？服务商可能收费。", count=len(eligible)), tr("开始翻译")):
+            self.start_translation(only_ids=eligible, runtime_incremental=True)
+
     def build_settings(self) -> None:
         page = self.page(tr("服务与设置"), tr("保存常用的翻译服务、模型和术语配置，按需切换。"))
-        profiles, layout = card(tr("配置方案"))
+        profiles, layout = card(tr("模型方案"))
         self.profile_picker = QComboBox()
         self.profile_picker.setAccessibleName(tr("当前配置方案"))
         self.profile_picker.currentIndexChanged.connect(lambda: self.switch_profile(self.profile_picker.currentData()))
         self.profile_save_button = button(tr("保存"), self.save_clicked, primary=True)
-        self.profile_save_button.setToolTip(tr("保存所有配置方案的修改"))
+        self.profile_save_button.setToolTip(tr("保存模型方案和设置；提示词方案需单独保存。"))
         self.profile_status = label(tr("·已保存"), "ProfileStatus")
         self.profile_status.setAccessibleName(tr("配置方案状态"))
         self.other_profile_status = label(tr("其他配置方案有未保存的修改"), "Body", wrap=True)
@@ -1291,6 +1517,22 @@ class Window(QMainWindow):
         self.secondary_fields = ServiceFields(self, secondary=True)
         layout.addWidget(self.secondary_fields)
         page.addWidget(self.secondary_card)
+
+        prompt_profiles_card, prompt_layout = card(tr("提示词方案"))
+        self.prompt_profile_picker = QComboBox()
+        self.prompt_profile_picker.setAccessibleName(tr("当前提示词方案"))
+        self.prompt_profile_picker.currentIndexChanged.connect(lambda: self.switch_prompt_profile(self.prompt_profile_picker.currentData()))
+        self.prompt_profile_status = label(tr("·已保存"), "ProfileStatus")
+        self.prompt_profile_status.setAccessibleName(tr("提示词方案状态"))
+        prompt_line = row(with_help(self.prompt_profile_picker, "当前提示词方案"),
+                          button(tr("保存"), self.save_prompt_clicked, primary=True),
+                          button(tr("新建…"), self.new_prompt_profile),
+                          button(tr("重命名…"), self.rename_prompt_profile),
+                          button(tr("删除…"), self.delete_prompt_profile))
+        prompt_line.setStretch(0, 1)
+        prompt_layout.addLayout(prompt_line)
+        prompt_layout.addWidget(self.prompt_profile_status)
+        page.addWidget(prompt_profiles_card)
 
         self.prompt_card, layout = card(tr("模型提示词"), tr("提示词用于语言模型。预设会覆盖编辑框中的文字。"))
         title = layout.takeAt(0).widget()
@@ -1360,7 +1602,7 @@ class Window(QMainWindow):
         for fields in (self.primary_fields, self.secondary_fields):
             fields.edited.connect(self.refresh_profile_status)
         for control in (self.prompt, self.review_prompt, self.glossary):
-            control.textChanged.connect(self.refresh_profile_status)
+            control.textChanged.connect(self.refresh_prompt_profile_status)
         for control in (self.mode, self.review_scope):
             control.currentIndexChanged.connect(self.refresh_profile_status)
         for name in PROFILE_NUMBERS:
@@ -1389,14 +1631,7 @@ class Window(QMainWindow):
         self.primary_fields.load(profile)
         self.secondary_fields.load(profile["secondary"])
         set_combo(self.mode, profile["mode"])
-        stored_prompt = profile["prompt"]
-        builtin = BUILTIN_PRESETS.get(stored_prompt)
-        set_combo(self.preset, builtin or "默认")
-        self.prompt.setPlainText(preset_text(builtin, self.ui_language) if builtin else stored_prompt)
-        stored_review = profile["review_prompt"]
-        self.review_prompt.setPlainText(self.default_review_prompt() if stored_review == engine.DEFAULT_REVIEW_PROMPT else stored_review)
         set_combo(self.review_scope, profile["review_scope"])
-        self.glossary.setPlainText(profile["glossary"])
         for name in PROFILE_NUMBERS:
             getattr(self, name).setValue(profile[name])
         self.parallel.setChecked(profile["parallel"])
@@ -1452,7 +1687,7 @@ class Window(QMainWindow):
         base = dict(self.profiles[self.profile_name])
         base.pop("protected_key", None)
         base.pop("key_decrypt_failed", None)
-        return normalize_profile({
+        return model_profile({
             **base, **self.collect_profile(), **self.primary_fields.profile_values(),
             "secondary": self.secondary_fields.profile_values(),
         })
@@ -1476,13 +1711,130 @@ class Window(QMainWindow):
     def has_unsaved_profiles(self) -> bool:
         return (self.profiles | {self.profile_name: self.draft_profile()}) != self._saved_profiles
 
+    def set_prompt_profile_items(self) -> None:
+        blocked = self.prompt_profile_picker.blockSignals(True)
+        self.prompt_profile_picker.clear()
+        for name in self.prompt_profiles:
+            self.prompt_profile_picker.addItem(tr(name) if name == "默认" else name, name)
+        set_combo(self.prompt_profile_picker, self.prompt_profile_name)
+        self.prompt_profile_picker.blockSignals(blocked)
+
+    def load_prompt_profile(self) -> None:
+        import prompt_profiles
+        profile = prompt_profiles.normalize(self.prompt_profiles[self.prompt_profile_name])
+        self._loading_prompt_profile = True
+        stored_prompt = profile["prompt"]
+        builtin = BUILTIN_PRESETS.get(stored_prompt)
+        set_combo(self.preset, builtin or "默认")
+        self.prompt.setPlainText(preset_text(builtin, self.ui_language) if builtin else stored_prompt)
+        stored_review = profile["review_prompt"]
+        self.review_prompt.setPlainText(self.default_review_prompt() if stored_review == engine.DEFAULT_REVIEW_PROMPT else stored_review)
+        self.glossary.setPlainText(profile["glossary"])
+        self._prompt_loaded_values = deepcopy(self.prompt_profiles[self.prompt_profile_name])
+        self._prompt_loaded_display = {"prompt": self.prompt.toPlainText(),
+                                       "review_prompt": self.review_prompt.toPlainText(),
+                                       "glossary": self.glossary.toPlainText()}
+        self._loading_prompt_profile = False
+        self.refresh_prompt_profile_status()
+
+    def draft_prompt_profile(self) -> dict:
+        import prompt_profiles
+        values = {"prompt": self.prompt.toPlainText(), "review_prompt": self.review_prompt.toPlainText(),
+                  "glossary": self.glossary.toPlainText()}
+        normalized = prompt_profiles.normalize(values)
+        return {key: self._prompt_loaded_values[key] if values[key] == self._prompt_loaded_display[key]
+                else normalized[key] for key in values}
+
+    def has_unsaved_prompt_profiles(self) -> bool:
+        return (self.prompt_profile_name != self._saved_prompt_profile_name or
+                (self.prompt_profiles | {self.prompt_profile_name: self.draft_prompt_profile()}) != self._saved_prompt_profiles)
+
+    def refresh_prompt_profile_status(self) -> None:
+        if self._loading_prompt_profile:
+            return
+        dirty = self.has_unsaved_prompt_profiles()
+        self.prompt_profile_status.setText(tr("·未保存" if dirty else "·已保存"))
+        self.prompt_profile_status.setProperty("state", "dirty" if dirty else "saved")
+        self.prompt_profile_status.style().unpolish(self.prompt_profile_status)
+        self.prompt_profile_status.style().polish(self.prompt_profile_status)
+
+    def save_prompt_settings(self) -> bool:
+        self.prompt_profiles[self.prompt_profile_name] = self.draft_prompt_profile()
+        updated = self.settings | {"prompt_profiles": deepcopy(self.prompt_profiles),
+                                   "active_prompt_profile": self.prompt_profile_name}
+        try:
+            backend.save_settings(updated)
+        except Exception as error:
+            self._save_error = str(error)
+            return False
+        self.settings = updated
+        self._saved_prompt_profiles = deepcopy(self.prompt_profiles)
+        self._saved_prompt_profile_name = self.prompt_profile_name
+        self._save_error = ""
+        self.refresh_prompt_profile_status()
+        return True
+
+    def save_prompt_clicked(self) -> None:
+        if not self.save_prompt_settings():
+            offer_error(self, tr("保存设置失败"), self._save_error)
+
+    def switch_prompt_profile(self, name: str) -> None:
+        if not name or name == self.prompt_profile_name:
+            return
+        self.prompt_profiles[self.prompt_profile_name] = self.draft_prompt_profile()
+        self.prompt_profile_name = name
+        self.load_prompt_profile()
+
+    def prompt_profile_input(self, heading: str, initial: str = "") -> str:
+        name, accepted = QInputDialog.getText(self, heading, tr("给提示词方案起个名字"), text=initial)
+        name = name.strip()
+        if not accepted or not name or name == initial:
+            return ""
+        if name in self.prompt_profiles:
+            offer_error(self, tr("名称已存在"), tr("请输入一个尚未使用的方案名称。"))
+            return ""
+        if len(name) > 36:
+            offer_error(self, tr("名称过长"), tr("配置方案名称最多可填写 36 个字符。"))
+            return ""
+        return name
+
+    def new_prompt_profile(self) -> None:
+        if name := self.prompt_profile_input(tr("新建提示词方案")):
+            self.prompt_profiles[self.prompt_profile_name] = self.draft_prompt_profile()
+            self.prompt_profiles[name] = {"prompt": engine.DEFAULT_PROMPT,
+                                          "review_prompt": engine.DEFAULT_REVIEW_PROMPT, "glossary": ""}
+            self.prompt_profile_name = name
+            self.set_prompt_profile_items()
+            self.load_prompt_profile()
+
+    def rename_prompt_profile(self) -> None:
+        if name := self.prompt_profile_input(tr("重命名提示词方案"), self.prompt_profile_name):
+            draft = self.draft_prompt_profile()
+            self.prompt_profiles.pop(self.prompt_profile_name)
+            self.prompt_profile_name = name
+            self.prompt_profiles[name] = draft
+            self.set_prompt_profile_items()
+            self.refresh_prompt_profile_status()
+
+    def delete_prompt_profile(self) -> None:
+        name = self.prompt_profile_picker.currentText()
+        if not confirm(self, tr("删除提示词方案"), tr("移除「{name}」？保存后才会删除文件中的方案。", name=name), tr("删除方案")):
+            return
+        self.prompt_profiles.pop(self.prompt_profile_name)
+        if not self.prompt_profiles:
+            self.prompt_profiles["默认"] = {"prompt": engine.DEFAULT_PROMPT,
+                                            "review_prompt": engine.DEFAULT_REVIEW_PROMPT, "glossary": ""}
+        self.prompt_profile_name = next(iter(self.prompt_profiles))
+        self.set_prompt_profile_items()
+        self.load_prompt_profile()
+
     def save_settings(self) -> bool:
         self.profiles[self.profile_name] = self.draft_profile()
-        committed = {name: commit_profile_credentials(draft) for name, draft in self.profiles.items()}
+        committed = {name: model_profile(commit_profile_credentials(draft)) for name, draft in self.profiles.items()}
         updated = self.settings | {
             "profiles": committed, "active_profile": self.profile_name,
             "game_folder": self.game_folder(), "target": self.target_tag() or self.settings.get("target", "zh-CN"),
-            "ui_language": self.ui_language,
+            "ui_language": self.ui_language, "collect_runtime": self.runtime_collect.isChecked(),
         }
         try:
             backend.save_settings(updated)
@@ -1490,6 +1842,7 @@ class Window(QMainWindow):
             self._save_error = str(error)
             return False
         self.settings = updated
+        self.refresh_runtime_save_status()
         self.profiles = committed
         self._saved_profiles = deepcopy(committed)
         profile = committed[self.profile_name]
@@ -1527,7 +1880,7 @@ class Window(QMainWindow):
 
     def new_profile(self) -> None:
         if name := self.profile_input(tr("新建配置方案")):
-            self.profiles[name] = normalize_profile({})
+            self.profiles[name] = model_profile({})
             self.set_profile_items()
             set_combo(self.profile_picker, name)
 
@@ -1547,7 +1900,7 @@ class Window(QMainWindow):
             return
         self.profiles.pop(self.profile_name)
         if not self.profiles:
-            self.profiles["默认"] = normalize_profile({})
+            self.profiles["默认"] = model_profile({})
         self.profile_name = next(iter(self.profiles))
         self.set_profile_items()
         self.load_profile()
@@ -1739,6 +2092,10 @@ class Window(QMainWindow):
         self.project = project
         self.project_folder = folder
         self.project_target = target
+        self._runtime_near_limit = False
+        self.runtime_limit_notice.hide()
+        self._runtime_rows = project.runtime_items() if hasattr(project, "runtime_items") else []
+        self.render_runtime()
         self._recommend_review = False
         self.show_progress("已载入 {count:,} 条文本。", count=len(project.entries))
         self.progress_bar.setRange(0, 100)
@@ -1762,6 +2119,48 @@ class Window(QMainWindow):
         if self.project_matches():
             self.start_translation(only_ids=set(self.project.unfinished_ids), resume=True)
 
+    def batch_translation(self, *, force: bool = False) -> None:
+        if self._worker is not None or not self.project_matches():
+            return
+        config = self.collect_profile()
+        if config["provider"] not in ("OpenAI", "Custom") or config["mode"] not in ("quick", "context"):
+            offer_error(self, tr("请调整翻译路径"), tr("Batch 异步翻译需要 OpenAI API 或 Custom 兼容服务，并使用快速或上下文翻译。"))
+            return
+        if not self.validate_services([config]):
+            return
+        project = self.project
+        pending = project.batch_pending()
+        if pending and force:
+            return
+        config["batch_action"] = "check" if pending else "submit"
+        if not pending:
+            count = sum(not entry.get("locked") and (force or not entry.get("translation")) for entry in project.entries)
+            message = tr("提交全部 {count:,} 条未锁定文本进行 Batch 重译？已有译文可能被替换。费用取决于服务商，处理可能需要 24 小时。暂停不会取消服务端任务；重新打开应用后可继续查收。", count=count) if force else tr("提交 {count:,} 条未翻译且未锁定的文本进行 Batch 异步翻译？费用取决于服务商，处理可能需要 24 小时。暂停不会取消服务端任务；重新打开应用后可继续查收。", count=count)
+            if not count or not confirm(self, tr("提交 Batch 翻译"), message, tr("提交")):
+                return
+        self.progress_bar.setRange(0, 0)
+        self.show_progress("正在处理 Batch 任务…")
+        self.start_job("Batch 翻译", lambda job: project.batch_translate(config, force, job.cancel, job.progress.emit),
+                       lambda summary: self.translation_complete(str(summary), False))
+
+    def forget_batch(self) -> None:
+        if self._worker is not None or not self.project_matches() or not self.project.batch_pending():
+            return
+        message = tr("忘记本地 Batch 任务？这不会取消云端任务，并会丢失查收关联。再次提交可能重复付费。")
+        if confirm(self, tr("忘记本地任务"), message, tr("忘记任务")):
+            self.project.batch_forget()
+            self.refresh()
+
+    def retranslate_all(self) -> None:
+        if not self.project_matches():
+            return
+        ids = {entry["id"] for entry in self.project.entries if not entry.get("locked")}
+        if not ids:
+            return
+        message = tr("重译全部 {count:,} 条未锁定文本？已有译文可能被替换，并产生服务费用。", count=len(ids))
+        if confirm(self, tr("强制重译"), message, tr("开始重译")):
+            self.start_translation(only_ids=ids)
+
     def retranslate_selected(self) -> None:
         ids = {entry["id"] for entry in self.selected_memory_entries() if not entry.get("locked")}
         if not ids:
@@ -1770,8 +2169,11 @@ class Window(QMainWindow):
         if confirm(self, tr("重译选中条目"), message, tr("开始重译")):
             self.start_translation(only_ids=ids)
 
-    def start_translation(self, *, only_ids: set[str] | None = None, resume: bool = False) -> None:
+    def start_translation(self, *, only_ids: set[str] | None = None, resume: bool = False, runtime_incremental: bool = False) -> None:
         if self._worker is not None or not self.project_matches() or (only_ids is not None and not only_ids):
+            return
+        if getattr(self.project, "batch_pending", lambda: False)():
+            offer_error(self, tr("存在 Batch 任务"), tr("请先查收或忘记本地 Batch 任务，以免重复收费。"))
             return
         config = self.collect_profile()
         mode = config["mode"]
@@ -1795,11 +2197,15 @@ class Window(QMainWindow):
         self.show_progress("准备翻译…")
         machine_first_pass = only_ids is None and mode == "quick" and not llm
         self.start_job(
-            "翻译文本", lambda job: project.translate(config, only_ids is not None, job.cancel, job.progress.emit),
+            "翻译文本", lambda job: project.translate(config, only_ids is not None and not runtime_incremental, job.cancel, job.progress.emit),
             lambda summary: self.translation_complete(str(summary), machine_first_pass),
         )
 
     def translation_complete(self, summary: str, machine_first_pass: bool) -> None:
+        if self.project_matches() and hasattr(self.project, "runtime_items"):
+            self._runtime_rows = self.project.runtime_items()
+            self.render_runtime()
+            self.refresh(reload_memory=True)
         self.show_progress(summary, backend_text=True)
         if machine_first_pass and summary.startswith("翻译完成，") and not self.project.review_remaining:
             self._recommend_review = True
@@ -1860,7 +2266,7 @@ class Window(QMainWindow):
             self._eta_timer.stop()
             self.eta_display.hide()
             self.cancel_button.setEnabled(False)
-            text = "正在暂停。已保存的建议可随时查看，剩余条目可继续复核。" if self._job_name == "复核译文" else "正在暂停。已保存的译文可在下次翻译时继续使用。"
+            text = ("正在暂停。服务端 Batch 任务不会取消，可稍后继续查收。" if self._job_name == "Batch 翻译" else "正在暂停。已保存的建议可随时查看，剩余条目可继续复核。" if self._job_name == "复核译文" else "正在暂停。已保存的译文可在下次翻译时继续使用。")
             self.show_progress(text)
 
     def show_review_suggestions(self) -> None:
@@ -1892,12 +2298,14 @@ class Window(QMainWindow):
             return
         if Path(path).suffix.lower() != ".asar":
             path += ".asar"
+        project.collect_runtime = self.runtime_collect.isChecked()
         self.start_job("导出翻译补丁", lambda job: project.build(path), lambda count: self.show_progress("已导出 {count:,} 条译文。文件位于 {path}", count=count, path=path))
 
     def install(self) -> None:
         project = self.project
         if not confirm(self, tr("安装翻译补丁"), tr("关闭游戏后再继续。将在以下目录安装 {target} 翻译，并保留当前版本的原始文件供恢复。\n\n{folder}", target=self.project_target, folder=self.project_folder), tr("安装补丁")):
             return
+        project.collect_runtime = self.runtime_collect.isChecked()
         self.start_job("安装翻译补丁", lambda job: project.install(), lambda count: self.show_progress("已安装 {count:,} 条译文。可以启动游戏查看。", count=count))
 
     def restore(self) -> None:
@@ -1951,6 +2359,9 @@ class Window(QMainWindow):
             if Path(path).suffix.lower() != ".json":
                 path += ".json"
             self.start_job("导出译文库", lambda job: project.export_memory(path), lambda _: self.memory_notice(tr("已导出至 {path}", path=path)))
+
+    def show_run_log(self) -> None:
+        RunLogDialog(self).exec()
 
     def show_progress(self, message: str, *, backend_text: bool = False, **values) -> None:
         self._progress_state = (message, backend_text, values)
@@ -2072,6 +2483,9 @@ class Window(QMainWindow):
             self._translated = translated
             self._pending = len(remaining)
             self.estimate.setText(tr("预计处理 {count:,} 条 · {chars:,} 个原文字符。费用以所选服务为准。", count=len(remaining), chars=chars) if project is not None else tr("扫描完成后会显示待翻译条数和原文字符数。"))
+        self.runtime_summary.setText(tr("漏译记录：{count:,} 条。可在漏译收集页面读取和检查。", count=len(self._runtime_rows)))
+        self.runtime_read.setEnabled(not busy and matches)
+        self.runtime_selection_changed()
         self.profile_hint.setText(tr("当前方案  {profile}  ·  {provider}  ·  {mode}", profile=self.profile_picker.currentText(), provider=self.primary_fields.provider.currentText(), mode=self.mode.currentText()))
         profiles = (self.primary_fields, self.secondary_fields) if self.mode.currentData() == "hybrid" else (self.primary_fields,)
         self.usage_display.setVisible(any(fields.provider.currentData() == SUBSCRIPTION and fields.subscription_state == "connected" for fields in profiles))
@@ -2088,7 +2502,15 @@ class Window(QMainWindow):
         for control in (self.folder, self.target, self.browse_button, self.detect_button):
             control.setEnabled(not busy)
         self.scan_button.setEnabled(not busy and bool(self.game_folder()) and bool(self.target_tag()))
-        self.translate_button.setEnabled(not busy and matches and self._pending > 0)
+        batch_pending = getattr(project, "batch_pending", lambda: False)() if matches and not busy else False
+        self.translate_button.setEnabled(not busy and matches and not batch_pending and self._pending > 0)
+        self.retranslate_all_button.setEnabled(not busy and matches and not batch_pending and any(not entry.get("locked") for entry in entries))
+        self.batch_button.setText(tr("查收 Batch 任务" if batch_pending else "Batch 异步翻译…"))
+        self.batch_button.setEnabled(not busy and matches and (batch_pending or self._pending > 0))
+        self.batch_force_button.setEnabled(not busy and matches and not batch_pending and any(not entry.get("locked") for entry in entries))
+        self.batch_forget_button.setVisible(batch_pending)
+        self.batch_forget_button.setEnabled(not busy and batch_pending)
+        self.batch_button.setToolTip(tr("存在 Batch 任务时，请先查收或忘记本地任务，以免重复收费。") if batch_pending else "")
         if not busy:
             unfinished = len(project.unfinished_ids) if matches else 0
             self.resume_control.setVisible(unfinished > 0)
@@ -2098,7 +2520,7 @@ class Window(QMainWindow):
             self.review_button.setText(tr("继续复核" if review_remaining else "开始复核"))
             self.review_button.setToolTip(tr("可复核 {count:,} 条已有译文。复核建议需要确认后才会应用。", count=review_remaining or review_ready))
             self._can_review = bool(review_remaining or review_ready)
-        self.resume_button.setEnabled(not busy)
+        self.resume_button.setEnabled(not busy and not batch_pending)
         self.review_button.setEnabled(not busy and matches and self._can_review)
         self.review_suggestions_button.setEnabled(not busy and matches)
         self.review_hint.setVisible(not busy and matches and self._recommend_review)
@@ -2122,7 +2544,9 @@ class Window(QMainWindow):
             item.setEnabled(ready)
         selected = self.selected_memory_entries() if ready else []
         self.edit_button.setEnabled(ready and len(selected) == 1)
-        self.retranslate_button.setEnabled(ready and any(not entry.get("locked") for entry in selected))
+        batch_pending = getattr(self.project, "batch_pending", lambda: False)() if ready else False
+        self.retranslate_button.setEnabled(ready and not batch_pending and any(not entry.get("locked") for entry in selected))
+        self.retranslate_button.setToolTip(tr("存在 Batch 任务时，请先查收或忘记本地任务，以免重复收费。") if batch_pending else "")
         if busy:
             self.memory_count.setText(tr("正在{name}…", name=tr(self._job_name)))
         elif ready:
@@ -2152,7 +2576,7 @@ class Window(QMainWindow):
                 elif self._job_name in ("登录 ChatGPT", "获取模型", "测试连接"):
                     self._worker.cancel.set()
                 return
-        if self.has_unsaved_profiles() and not confirm(self, tr("配置方案有未保存的修改"), tr("继续关闭会丢弃所有未保存的配置方案修改。"), tr("不保存并关闭")):
+        if (self.has_unsaved_profiles() or self.has_unsaved_prompt_profiles() or self._runtime_collect != bool(self.settings.get("collect_runtime", False))) and not confirm(self, tr("设置有未保存的修改"), tr("继续关闭会丢弃未保存的设置、模型方案和提示词方案修改。"), tr("不保存并关闭")):
             event.ignore()
             self._close_after_job = False
             self.report_deferred_job_result()
@@ -2228,8 +2652,8 @@ def self_test(app: QApplication) -> int:
                 "reasoning_format": "qwen4", "reasoning_effort": "xhigh", "max_output_tokens": 8000,
             }
             assert window.primary_fields.llm_extra == {"top_k": 20}
-            window.profiles[window.profile_name]["prompt"] = engine.LEGACY_DEFAULT_PROMPT
-            window.load_profile()
+            window.prompt_profiles[window.prompt_profile_name]["prompt"] = engine.LEGACY_DEFAULT_PROMPT
+            window.load_prompt_profile()
             assert window.prompt.toPlainText() == messages.DEFAULT_PROMPT_EN
             window.prompt.setPlainText("Preserve the edited prompt.")
             window.review_prompt.setPlainText("Preserve the edited review prompt.")
@@ -2271,7 +2695,7 @@ def self_test(app: QApplication) -> int:
                 assert set(parameters.option_fields) == {"reasoning_effort"} and not parameters.numeric and parameters.extra is None
                 parameters.close()
                 fields.load(original_service)
-            found = backend.detect_game()
+            found = os.environ.get("AAT_SELF_TEST_GAME") or backend.detect_game()
             if found:
                 window.change_page(0)
                 window.folder.setText(found)
@@ -2312,7 +2736,9 @@ def self_test(app: QApplication) -> int:
             assert profile["parallel"] and profile["concurrency"] == 4
             assert profile["context_depth"] == 9 and profile["llm_extra"]["top_k"] == 20
             assert profile["review_scope"] == "segment" and profile["review_context_depth"] == 7
-            assert profile["review_prompt"] == "Preserve the edited review prompt."
+            assert window.save_prompt_settings()
+            prompt_profile = backend.load_settings()["prompt_profiles"][window.prompt_profile_name]
+            assert prompt_profile["review_prompt"] == "Preserve the edited review prompt."
             window.close()
         return 0
     except Exception as error:

@@ -12,12 +12,14 @@ Context: {context}
 Glossary: {glossary}
 Entries: {text}"""
 
-DEFAULT_PROMPT_EN = """Localize Attorney Adventure from {source_language} into {target_language}. Prioritize accurate legal meaning, procedure, and deductive clues, then polish voice and readability.
+DEFAULT_PROMPT_EN = """Localize Attorney Adventure from {source_language} into {target_language}. Players rely on the wording to decide who can act, under what conditions, by when, and what the evidence establishes.
 
-1. Identify the jurisdiction, type of proceeding, and procedural stage from the game's setting. Preserve who acts, what they act upon, and the legal effect. Distinguish civil and criminal roles, charges and convictions, testimony and findings of fact, offering and admitting an exhibit, excluding evidence and assigning it little weight, and procedural rulings and final judgments. Keep liability, burden of proof, and standard of proof distinct. Preserve the status and degree of allegations, uncertainty, requests, and objections. Where the jurisdiction or procedure is ambiguous, use precise, jurisdiction-neutral terms that preserve the ambiguity.
-2. Follow the glossary where it fits the intended meaning. Be consistent for the same legal concept, character, institution, and exhibit. Resolve polysemy from context. Distinguish a sustained objection from an overruled one, a charge from a conviction, and a numbered exhibit from evidence in general. Keep exhibit labels, statute numbers, and citations intact.
-3. Preserve negation, conditions, exceptions, quantities, chronology, speakers, and referents. A contradiction, evasive wording, deliberate legal solecism, or pun can be a clue. Preserve its function and the range of inferences the player can draw. Keep each character's register and legal literacy. Make dialogue readable aloud and UI labels easy to scan. Retain placeholders, control markers, and meaningful line breaks.
-4. Before returning each entry, check legal roles, meaning, procedural status, negation, and evidence details. Use surrounding text as reference for disambiguation and consistent wording. Output translations for the requested entries only.
+Use each source as authority. Identify the function of the line from the scene and nearby sources. Apply glossary terms only in the matching sense. Treat draft and previous as fallible. Never insert nearby facts, deductions or gameplay advice.
+• Follow the US legal setting. Distinguish police recommendations, prosecution decisions and convictions. Distinguish offering evidence, admission, exclusion and evidentiary weight. Preserve speakers, hearsay, negation, uncertainty, contradictions and slips. Leave allegations as allegations.
+• Translate the action and its effect. Use concise verbs for controls and distinguish pending from completed states. In plea negotiations, extend an offer means make a proposal, while extend a deadline means allow more time. Distinguish file charges from a case file.
+• Trial is set for gives a scheduled date. Time for trial runs to gives a deadline. Preserve triggers, exceptions, earlier or later of two dates, sequence, quantities and units. Never calculate missing dates.
+• Translate visible words including short labels and fragments. Keep names identifiable and preserve citations and exhibit numbers. Fit fragments back into their surroundings without adding a subject or punctuation. Copy each placeholder exactly as often as given, reordering if needed. Preserve markup, significant spaces and line breaks.
+Silently verify that each id conveys the same action or fact. Return only the requested entries.
 
 Scene: {scene}
 Context: {context}
@@ -33,19 +35,16 @@ Context: {context}
 Glossary: {glossary}
 Entries to review: {text}"""
 
-DEFAULT_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure localization from {source_language} into {target_language}. Compare each source and current translation and keep the current wording by default (keep). Suggest a correction (revise) only when you can point to a specific, material problem supported by the source or supplied context. Keep wording that already conveys the meaning and tone clearly, even if you could phrase it differently. If the evidence is insufficient, the jurisdiction is unclear, or the correction is uncertain, keep the current translation. Every entry in a batch can be keep.
+DEFAULT_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure translation from {source_language} into {target_language}. Compare source and current for each id and keep the current wording by default (keep). An entire batch can be keep. Use context only to resolve meaning.
 
-Check for three kinds of material issues:
-1. A change to legal meaning or procedure, such as confusing an accusation with a conviction, testimony with a finding, or offering an exhibit with admitting it, or changing the burden of proof, the standard of proof, or the certainty of an allegation.
-2. A change to case facts or clues, such as mistranslating negation, conditions, exceptions, names, references, dates, quantities, event order, or exhibit numbers. Preserve contradictions, slips, wordplay, deliberate ambiguity, and the information the player has at this point in the story.
-3. A problem that seriously impairs comprehension or use, such as omitted essential information, wording that is difficult to understand, inconsistent names that make one person or exhibit seem like several, or lost placeholders, control markers, or meaningful line breaks.
+Would a player take a different action, misunderstand a fact or miss a deadline? Check each entry for:
+• A change in actor, role or legal effect. Distinguish recommendations, charges and convictions, evidence offered or admitted, exclusion and weight. Preserve hearsay, negation and uncertainty.
+• Confusion between a scheduled hearing and a deadline, or making an offer and extending its validity. Check triggers, exceptions, sequence, quantities, units, citations and exhibit numbers.
+• Missing visible meaning, unusable controls, mistaken identity, lost placeholders or broken fragments. Names, citations, acronyms and intentionally incomplete fragments can be correct. Preserve contradictions, slips and ambiguity.
 
-When revision is warranted, change only what fixes the material problem. Preserve correct wording, tone, and formatting. Give the full corrected entry and briefly identify the specific error and its effect.
-
-Examples using Simplified Chinese:
-- keep: “I saw him leave.” is translated as 「我看见他离开了。」 That is already accurate. 「我看到他走了。」 is only an alternative phrasing.
-- revise: “The exhibit was offered, but not admitted.” is translated as 「证物已提交并获采纳。」 Change only what is needed: 「证物已提交，但未获采纳。」 The current version reverses the admission status.
-- keep: The source leaves the referent of “they” unclear, and the translation preserves that uncertainty. Keep it even if one character seems most likely.
+Use revise only with clear evidence of a specific material error and a reliable fix. Make the smallest correction and return the entire corrected entry with all placeholders and their counts, markup and line breaks intact. Explain the discrepancy and its impact. Use keep for stylistic preferences, equivalent wording or insufficient evidence. For keep, translation and reason must both be empty strings. Judge each id independently. Several entries in one passage may need correction.
+Check the object of ambiguous verbs even when the wording sounds fluent. In plea negotiations, “extend an offer” and “an offer was extended” mean making or communicating a proposal. A time extension requires evidence of a deadline, validity period or extra time. Revise the button “Extend Offer” rendered as 「延长提议」 when it sends a proposal. Keep “extend the offer deadline” rendered as 「延长方案答复期限」. Do not change a line solely because it contains extend.
+Examples for Simplified Chinese: keep “I saw him leave.” rendered as 「我看见他离开了。」. For “offered but not admitted” rendered as 「已提交并获采纳」, revise to 「已提交但未获采纳」 because the missing negation reverses admission.
 
 Scene: {scene}
 Context: {context}
@@ -55,6 +54,8 @@ Entries to review: {text}"""
 
 _EXACT = {
     "配置格式不正确。": "The configuration format is invalid.",
+    "提示词方案格式无效。": "The prompt profile format is invalid.",
+    "模型方案格式无效。": "The model profile format is invalid.",
     "旧译文库仍在使用。请关闭旧版程序后重试。": "The previous translation memory is still in use. Close the older version and try again.",
     "旧版配置的格式不正确。": "The previous configuration format is invalid.",
     "旧数据正在另一个窗口迁移。请稍后重试。": "Another window is migrating the previous data. Try again shortly.",
@@ -203,6 +204,15 @@ _EXACT = {
     "Microsoft 区域代码格式无效。": "The Microsoft region code is incorrectly formatted.",
     "条目上下文格式无效。": "The entry context is incorrectly formatted.",
     "译文条目数量与本批次不一致。": "The number of translations does not match the batch.",
+    "异步批处理仅支持 OpenAI 或自定义服务的普通和上下文翻译。": "Batch translation supports only OpenAI or Custom services in quick or context-aware mode.",
+    "已有待查收的批处理，请先查收。": "A Batch job is already pending. Check it first.",
+    "当前没有待查收的批处理。": "There is no Batch job to check.",
+    "批处理内容过多，请选择较少的条目后重试。": "The Batch job is too large. Select fewer entries and try again.",
+    "已取消提交。": "Submission canceled.", "正在提交异步批处理…": "Submitting Batch job…",
+    "批处理已提交，请稍后再次点击查收。": "Batch job submitted. Check it again later.",
+    "待查收任务属于其他服务地址，请切换回原服务。": "This job belongs to another service address. Switch back to the original service.",
+    "上次提交结果无法确认，为避免重复提交，已保留任务状态。请检查服务端任务。": "The previous submission could not be confirmed. Its local state was retained to prevent duplicate submission. Check the provider's jobs.",
+    "已暂停查收。": "Checking paused.", "任务关联已变化，未保存本次查收结果。": "The job association changed, so these results were not saved.",
     "请选择有效的翻译模式。": "Choose a valid translation mode.",
     "上下文翻译和译文审校需要选择大语言模型服务。": "Contextual translation and review require a language model service.",
     "混合模式需要选择传统翻译服务初译和大语言模型服务润色。": "Hybrid mode requires a machine translation service for the draft and a language model service for refinement.",
@@ -212,6 +222,11 @@ _EXACT = {
 
 _PROVIDER = r"(DeepL(?: Free| Pro)?|Microsoft|Google|OpenAI|DeepSeek|Ollama|Custom|ChatGPT Subscription)"
 _PATTERNS = tuple((re.compile(pattern, re.DOTALL), translated) for pattern, translated in (
+    (r"本地任务关联已变化；服务端任务 ID 为 (.+)，请到服务端检查。", "The local job association changed. Check the provider for job ID {0}."),
+    (r"批处理仍在进行：(.+)。", "Batch job is still processing: {0}."),
+    (r"已保存 (\d+) 条，其余留待补译。", "Saved {0} entries; the remainder still need translation."),
+    (r"批处理完成，已保存 (\d+)/(\d+) 条，其余留待补译。", "Batch job completed. Saved {0}/{1} entries; the remainder still need translation."),
+    (r"批处理结束（(.+)），已保存 (\d+)/(\d+) 条，其余留待补译。", "Batch job ended ({0}). Saved {1}/{2} entries; the remainder still need translation."),
     (r"正在使用 ChatGPT 订阅：(.+)", "Using ChatGPT plan: {0}"),
     (r"(?P<label>超时秒数|重试次数|温度|Top P)必须为数字。", "{0} must be a number."),
     (r"(?P<label>超时秒数|重试次数|温度|Top P)必须在 (\S+) 至 (\S+) 之间。", "{0} must be between {1} and {2}."),

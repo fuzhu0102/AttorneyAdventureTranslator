@@ -2,6 +2,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
 import unittest
@@ -364,6 +365,10 @@ class AdapterTests(unittest.TestCase):
 
 class HttpTests(unittest.TestCase):
     def setUp(self):
+        import backend
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(backend, 'DATA', Path(temp.name)))
         self.requests = []
         self.release = Event()
         self.started = Event()

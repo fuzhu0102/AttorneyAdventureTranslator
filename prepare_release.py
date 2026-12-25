@@ -2,6 +2,7 @@
 
 from importlib.metadata import distribution
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -16,8 +17,18 @@ PACKAGES = (
 )
 
 
+def windows_version(version: str) -> tuple[int, int, int, int]:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?", version)
+    if not match:
+        raise ValueError(f"Invalid application version: {version}")
+    number = tuple(int(part or 0) for part in match.groups())
+    if any(part > 65535 for part in number):
+        raise ValueError(f"Windows version component exceeds 65535: {version}")
+    return number
+
+
 def write_version_resource():
-    number = (*map(int, APP_VERSION.split(".")), 0)
+    number = windows_version(APP_VERSION)
     (BUILD / "version-info.txt").write_text(f"""VSVersionInfo(
     ffi=FixedFileInfo(
         filevers={number}, prodvers={number}, mask=0x3f, flags=0x0,
@@ -43,7 +54,7 @@ def write_notices():
     if notices.exists():
         shutil.rmtree(notices)
     notices.mkdir(parents=True)
-    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+    for name in ("LICENSE", "LGPL-3.0.txt", "THIRD_PARTY_NOTICES.md"):
         shutil.copyfile(ROOT / name, notices / name)
     python_license = Path(sys.base_prefix) / "LICENSE.txt"
     if python_license.is_file():

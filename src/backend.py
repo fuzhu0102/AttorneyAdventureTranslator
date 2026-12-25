@@ -22,6 +22,8 @@ import winreg
 
 import engine
 import game
+import run_log
+from functools import wraps
 
 
 _APPLICATION_ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
@@ -90,13 +92,37 @@ def _protect(data, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
 
 
-def _credentials(value, decrypt):
+def _prompt_profiles_container(value):
+    if not isinstance(value, dict):
+        raise ValueError('提示词方案格式无效。')
+    result = {}
+    for name, profile in value.items():
+        if (not isinstance(name, str) or not isinstance(profile, dict)
+                or set(profile) != {'prompt', 'review_prompt', 'glossary'}
+                or any(not isinstance(text, str) for text in profile.values())):
+            raise ValueError('提示词方案格式无效。')
+        result[name] = dict(profile)
+    return result
+
+
+def _credentials(value, decrypt, _top=True):
     if isinstance(value, list):
-        return [_credentials(x, decrypt) for x in value]
+        return [_credentials(x, decrypt, False) for x in value]
     if not isinstance(value, dict):
         return value
-    result = {k: _credentials(v, decrypt) for k, v in value.items()
-              if k not in {"api_key", "protected_key", "key_decrypt_failed"}}
+    result = {}
+    for k, v in value.items():
+        if k in {"api_key", "protected_key", "key_decrypt_failed"}:
+            continue
+        if _top and k == 'prompt_profiles':
+            result[k] = _prompt_profiles_container(v)
+        elif _top and k == 'profiles':
+            if isinstance(v, dict) and any(not isinstance(name, str) or not isinstance(profile, dict) for name, profile in v.items()):
+                raise ValueError('模型方案格式无效。')
+            result[k] = ({name: _credentials(profile, decrypt, False) for name, profile in v.items()}
+                         if isinstance(v, dict) else _credentials(v, decrypt, False))
+        else:
+            result[k] = _credentials(v, decrypt, False)
     protected = value.get("protected_key")
     if decrypt:
         if protected is not None and protected != "":
@@ -118,12 +144,12 @@ def _credentials(value, decrypt):
     return result
 
 
-def _merge_protected(value, previous, provider_hint=None):
+def _merge_protected(value, previous, provider_hint=None, _top=True):
     if isinstance(value, list):
         if isinstance(previous, list):
-            return [_merge_protected(item, previous[index] if index < len(previous) else None)
+            return [_merge_protected(item, previous[index] if index < len(previous) else None, _top=False)
                     for index, item in enumerate(value)]
-        return [_merge_protected(item, None) for item in value]
+        return [_merge_protected(item, None, _top=False) for item in value]
     if not isinstance(value, dict):
         return value
     previous = previous if isinstance(previous, dict) else {}
@@ -137,12 +163,24 @@ def _merge_protected(value, previous, provider_hint=None):
     saved_protected = saved_for_provider.get("protected_key") if isinstance(saved_for_provider, dict) else None
     if isinstance(previous_provider, str):
         previous_options[previous_provider] = previous
-    result = {key: _merge_protected(item, previous.get(key)) for key, item in value.items()
-              if key not in {"protected_key", "provider_options"}}
+    result = {}
+    for key, item in value.items():
+        if key in {"protected_key", "provider_options"}:
+            continue
+        if _top and key == 'prompt_profiles':
+            result[key] = _prompt_profiles_container(item)
+        elif _top and key == 'profiles':
+            if isinstance(item, dict) and any(not isinstance(name, str) or not isinstance(profile, dict) for name, profile in item.items()):
+                raise ValueError('模型方案格式无效。')
+            before = previous.get(key) if isinstance(previous.get(key), dict) else {}
+            result[key] = ({name: _merge_protected(profile, before.get(name), _top=False) for name, profile in item.items()}
+                           if isinstance(item, dict) else _merge_protected(item, None, _top=False))
+        else:
+            result[key] = _merge_protected(item, previous.get(key), _top=False)
     options = value.get("provider_options")
     if isinstance(options, dict):
         result["provider_options"] = {
-            name: _merge_protected(item, previous_options.get(name), provider_hint=name)
+            name: _merge_protected(item, previous_options.get(name), provider_hint=name, _top=False)
             for name, item in options.items()
         }
     incoming = value.get("protected_key")
@@ -451,6 +489,16 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
     progress(0, total, "正在复核首批译文…" if review else "正在翻译首批文本…")
     workers = max(2, min(8, int(config.get("concurrency", 2)))) if config.get("parallel") else 1
     retries = deque()
+    sequence = 0
+    operation = 'review' if review else 'translate'
+
+    def invoke(batch, batch_config, number):
+        run_log.set_batch(number, operation)
+        try:
+            return action(batch, batch_config)
+        finally:
+            run_log.set_batch(None)
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         running = {}
         while True:
@@ -459,21 +507,26 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
                 if any(task.done() for task in running):
                     break
                 if retries:
-                    batch, batch_config, retries_left = retries.popleft()
+                    batch, batch_config, retries_left, number, retry_count = retries.popleft()
                 else:
                     request = next(batches, None) if streak < 3 else None
                     if request is None:
                         break
                     batch, batch_config = request
                     retries_left = 2
-                task = pool.submit(action, batch, batch_config)
-                running[task] = (batch, batch_config, retries_left)
+                    sequence += 1
+                    number, retry_count = sequence, 0
+                started = time.monotonic()
+                run_log.write('batch_start', operation=operation, batch=number, count=len(batch), retry=retry_count)
+                task = pool.submit(invoke, batch, batch_config, number)
+                running[task] = (batch, batch_config, retries_left, number, retry_count, started)
             if not running:
                 break
             task = next(as_completed(running))
-            batch, batch_config, retries_left = running.pop(task)
+            batch, batch_config, retries_left, number, retry_count, started = running.pop(task)
             try:
                 accepted, rejected, drafts = _result_parts(batch, task.result())
+                saved = 0
                 if accepted:
                     accepted_rows = [entry for entry in batch if entry["id"] in accepted]
                     saved = consume(accepted_rows, accepted, _with_row_context(batch_config, accepted))
@@ -488,11 +541,22 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
                                         if key in drafts or key in previous_drafts}
                         retry_config = dict(_with_row_context(batch_config, rejected),
                                             retry_feedback=rejected, retry_drafts=retry_drafts)
-                        retries.append((rows, retry_config, retries_left - 1))
+                        retries.append((rows, retry_config, retries_left - 1, number, retry_count + 1))
                     else:
                         failed += len(rejected)
                         error = next(iter(rejected.values()))[:250]
+                category = 'none' if not rejected else run_log.classify(ValueError(next(iter(rejected.values()))))
+                run_log.write('batch_end', operation=operation, batch=number, count=len(batch), accepted=saved,
+                              rejected=len(batch)-saved, retry=retry_count, duration_ms=int((time.monotonic()-started)*1000),
+                              status='partial' if rejected or saved < len(batch) else 'ok', error=category)
             except Exception as exc:
+                log_fields = dict(operation=operation, batch=number, count=len(batch), accepted=0,
+                                  rejected=len(batch), retry=retry_count, duration_ms=int((time.monotonic()-started)*1000),
+                                  status='cancelled' if cancel.is_set() else 'error', error=run_log.classify(exc))
+                status_code = run_log.http_status(exc)
+                if status_code is not None:
+                    log_fields['http_status'] = status_code
+                run_log.write('batch_end', **log_fields)
                 if not cancel.is_set():
                     if isinstance(exc, engine.SubscriptionQuotaError):
                         quota_reached = True
@@ -511,7 +575,33 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
     return f"{status}，{count_label} {done}/{total} 条。{error}"
 
 
+def _logged_operation(operation):
+    def decorate(function):
+        @wraps(function)
+        def wrapper(*args, **kwargs):
+            started = time.monotonic()
+            run_log.write(operation + '_start')
+            try:
+                result = function(*args, **kwargs)
+            except Exception as error:
+                run_log.write(operation + '_end', status='error', error=run_log.classify(error),
+                              duration_ms=int((time.monotonic()-started)*1000))
+                raise
+            status = 'ok'
+            if operation in {'translate', 'review'} and isinstance(result, str):
+                if result.startswith('已暂停'):
+                    status = 'cancelled'
+                elif result.startswith(('部分未完成', '复核部分未完成')):
+                    status = 'partial'
+            run_log.write(operation + '_end', status=status, error='none',
+                          duration_ms=int((time.monotonic()-started)*1000))
+            return result
+        return wrapper
+    return decorate
+
+
 class Project:
+    @_logged_operation('scan')
     def __init__(self, folder: str, target: str):
         if not folder or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", target):
             raise ValueError("请选择游戏目录和目标语言。")
@@ -541,6 +631,9 @@ class Project:
         self.version = self.scan.version
         self.entries = [dict(x, translation="", locked=False, previous="") for x in self.scan.entries]
         self.by_id = {x["id"]: x for x in self.entries}
+        self.collect_runtime = False
+        import runtime_store
+        runtime_store.restore(self)
         distinct_keys = Counter(x["key"] for x in self.entries)
         with self._database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -569,6 +662,22 @@ class Project:
                     and candidates and len(candidates) == 1):
                 entry["previous"] = next(iter(candidates))
 
+    def runtime_items(self, *, refresh=False):
+        import runtime_store
+        return runtime_store.items(self, refresh)
+
+    def runtime_log_near_limit(self):
+        import runtime_store
+        return runtime_store.near_limit(self)
+
+    def runtime_ignore(self, ids, ignored=True):
+        import runtime_store
+        return runtime_store.ignore(self, ids, ignored)
+
+    def runtime_add(self, ids):
+        import runtime_store
+        return runtime_store.add(self, ids)
+
     @contextmanager
     def _database(self):
         try:
@@ -591,7 +700,22 @@ class Project:
                     PRIMARY KEY(lang,version,id))""")
             except sqlite3.OperationalError as error:
                 raise ValueError(f"无法打开译文库：{error}") from error
+            db.execute("""CREATE TABLE IF NOT EXISTS batch_jobs (
+                lang TEXT, version TEXT, address TEXT, provider TEXT, batch_id TEXT, payload TEXT,
+                PRIMARY KEY(lang,version))""")
             yield db
+
+    def batch_pending(self):
+        import batch_jobs
+        return batch_jobs.pending(self)
+
+    def batch_forget(self):
+        with self._database() as db:
+            db.execute("DELETE FROM batch_jobs WHERE lang=? AND version=?", self._review_key)
+
+    def batch_translate(self, config, force, cancel, progress):
+        import batch_jobs
+        return batch_jobs.run(self, config, force, cancel, progress)
 
     @property
     def _review_key(self):
@@ -659,6 +783,7 @@ class Project:
                 updates.append((row["id"], row["translation"], bool(row.get("locked"))))
         return self._commit(updates)
 
+    @_logged_operation('translate')
     def translate(self, config, force, cancel, progress):
         only = set(config.get("only_ids", self.by_id))
         pending = [x for x in self.entries if x["id"] in only and not x["locked"]
@@ -734,6 +859,7 @@ class Project:
         self.review_remaining = remaining
         return accepted
 
+    @_logged_operation('review')
     def review(self, config, cancel, progress):
         if config.get("mode") == "hybrid":
             config = config | config["secondary"]
@@ -809,7 +935,10 @@ class Project:
         for key, text in translations.items():
             _check(self.by_id[key], text)
         path.unlink(missing_ok=True)
-        count = game.build(self.scan, translations, self.target, str(path))
+        if self.collect_runtime:
+            count = game.build(self.scan, translations, self.target, str(path), collect_runtime=True)
+        else:
+            count = game.build(self.scan, translations, self.target, str(path))
         if not count or not path.stat().st_size:
             raise ValueError("未能写入任何译文。")
         return count
@@ -833,6 +962,7 @@ class Project:
             self._check_live()
             yield
 
+    @_logged_operation('install')
     def install(self):
         self._check_live()
         with _temporary(self.live.parent) as tmp:
@@ -860,6 +990,7 @@ class Project:
                 self.current, self.installed, self.scan = patched, True, source_scan
         return count
 
+    @_logged_operation('restore')
     def restore(self):
         if not self.installed:
             raise ValueError("本次扫描未检测到本工具安装的汉化。")

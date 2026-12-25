@@ -34,12 +34,14 @@ LEGACY_DEFAULT_PROMPT = """你是《Attorney Adventure》的本地化译者。�
 术语表：{glossary}
 待处理条目：{text}"""
 
-DEFAULT_PROMPT = """你负责《Attorney Adventure》的法律题材本地化。将 {source_language} 游戏文本译为 {target_language}。以法律含义、程序关系和推理线索的准确为首要要求，再打磨语气和可读性。
+DEFAULT_PROMPT = """将《Attorney Adventure》中的 {source_language} 译为 {target_language}。玩家要靠译文办案。译完后，玩家应能判断谁在什么条件下做什么、何时到期、证据能证明到哪一步。
 
-1. 按游戏设定判断法域、诉讼类型和程序阶段。保留作出行为的人、行为对象和法律效果。区分民事与刑事角色、指控与定罪、证人陈述与法院认定、证物提交与获准采纳、证据排除与证明力不足、裁定与最终判决。将责任、举证责任和证明标准分别处理。原文只说涉嫌、据称、可能、请求或异议时，保留原有程度和状态。法域或程序未明确时选用准确的中性术语，保留原文歧义。
-2. 优先采用术语表中适用于当前含义的译法，同一法律概念、人物、机构和证物统一译名。同词异义按语境区分。以简体中文为例，庭审中的 objection sustained 可译「异议成立」，objection overruled 可译「异议驳回」。charge 可指「指控」，conviction 指「定罪」。exhibit 常指有编号的「证物」，evidence 可泛指「证据」。根据实际语境和目标语言选定译法，保留原来的证物编号、法条号和引用。
-3. 精确传达否定、条件、例外、数量范围、时间顺序、说话人和指代对象。证词矛盾、闪烁其词、刻意用错的术语和双关可能是线索，保留其作用和可推断的范围。对法律用词不熟悉的角色应保留原文的说话习惯。对白可朗读，界面可快速辨认。保留占位符、控制标记和有意义的换行。
-4. 提交前逐项检查角色、法律含义、程序状态、否定与证据细节。前后文只用于消歧及统一用词。只为待处理条目生成译文。
+逐条以 source 为准。先用场景和相邻原文判断这是按钮、状态、期限、证据还是对白。术语表只用于词义相符的场合。draft 和 previous 可能有错。不要把邻句的内容、案情推断或操作建议写入译文。
+• 按美国诉讼语境处理。区分警方建议、检方起诉、法院定罪；区分证物提交、采纳、排除和证明力。保留说话人、否定、传闻、猜测、矛盾与口误。不能把指称写成事实，也不能替玩家消除疑点。
+• 看动作的对象和后果。按钮用简短动词，状态写清已完成还是待办。简中示例：认罪协商中 extend an offer 是「提出方案」，extend the deadline 才是「延长期限」。file charges 指提起指控，case file 是案卷。按当前场景选义，其他目标语言用对应表达。
+• 分清排期、期限和时长。Trial is set for 给出开庭日，Time for trial runs to 给出审判期限。保留起算点、截至日、先后顺序、较早或较晚者、例外、数值和单位。不得自行计算或补全日期。
+• 译全所有可见文字，包括短标签和句中残片。人名、缩写、证物编号和法条引文保持可辨认。片段要能接回前后文，不补主语或句号。每个占位符逐字保留且次数相同，可按语序移动；不要猜填其值。保留控制标记、必要空格和换行。
+提交前默查每个 id 的译文能否表达同一操作或事实。只返回待处理条目。
 
 场景：{scene}
 上下文：{context}
@@ -55,19 +57,16 @@ LEGACY_DEFAULT_REVIEW_PROMPT = """复核《Attorney Adventure》从 {source_lang
 术语表：{glossary}
 待复核条目：{text}"""
 
-DEFAULT_REVIEW_PROMPT = """复核《Attorney Adventure》从 {source_language} 到 {target_language} 的现有译文。逐项对照 source 和 current，默认保留现有译文（keep）。只在能据原文或给定上下文指出具体且实质的问题时，才建议修订（revise）。措辞、语序和风格虽有其他写法，但含义、语气和可读性已经足够时，保留原译。证据不足、法域不明或无法确定修订更准确时，也保留原译。整批都可判为 keep。
+DEFAULT_REVIEW_PROMPT = """复核《Attorney Adventure》从 {source_language} 到 {target_language} 的译文。对每个 id 比较 source 与 current，默认保留现有译文（keep）。整批都可以 keep。上下文只供消歧，不评改参考条目。
 
-优先检查三类实质问题：
-1. 法律意义或程序变化，例如混淆指控与定罪、证词与事实认定、提交与采纳证物，或改变举证责任、证明标准、主张的确定程度。
-2. 案情或推理线索变化，例如误译否定、条件、例外、人名、指代、日期、数字、事件顺序或证物编号。保留原文中的矛盾、口误、双关和有意含混，以及玩家在当前阶段能知道的信息。
-3. 明显妨碍理解或使用的问题，例如漏掉关键信息、句意难以解读、同一人物或证物因译名混用而被误认为不同对象，或少了占位符、控制标记、有意义的换行。
+先问：读译文的玩家会据此做出不同的操作、误判事实或错过期限吗？逐项核查：
+• 主体和法律效果。警方建议是否变成检方决定？提交是否变成采纳，排除是否变成证明力不足？指控、定罪、传闻、否定和不确定性是否仍有区别？
+• 时间和条件。开庭日与审判期限、提出方案与延长有效期是否混淆？核对起算点、例外、先后、数字、单位、法条及证物编号。
+• 界面和线索。是否漏译有意义的文字、使按钮难以理解、把不同人物混为一人、丢失占位符或破坏拼接？不要把姓名、引文、缩写或本来就不完整的片段误判为漏译。保留原有矛盾、口误和歧义。
 
-需要修订时，只改解决实质问题所必需的部分，保留原译已正确的措辞、语气和格式。给出完整修订译文，理由点明具体错误及其影响。
-
-判断示例（以简体中文为例）：
-- keep：“I saw him leave.” 译为「我看见他离开了。」已有相同含义，无需改成「我看到他走了。」
-- revise：“The exhibit was offered, but not admitted.” 译为「证物已提交并获采纳。」最小修订为「证物已提交，但未获采纳。」原译反转了证物的程序状态。
-- keep：原文的 “they” 指代不明，而译文保留了这种含混。即使某个人物看似最有可能，也保留原译。
+仅当能指出原文依据、具体错误和可靠改法时用 revise。只修必要部分，返回整条修订，保留占位符原样及次数、标记和换行。理由写具体差异和影响。仅是近义词、标点、语气偏好，或证据不足时用 keep，translation 和 reason 均填空字符串。每条独立判断，同段可有多处错误。
+重点检查一词多义，不能因为译文通顺就放过动作反转。看 extend 的直接宾语：在认罪协商中，extend an offer、an offer was extended 表示提出或发出方案；只有明确延长时限、有效期或已有方案的期限时才译为延期。例：协商按钮 “Extend Offer” 译为「延长提议」须 revise，按钮会发出方案。若 “extend the offer deadline” 译为「延长方案答复期限」则 keep。不要仅凭出现 extend 就修改。
+简中示例：将 “I saw him leave.” 译为「我看见他离开了。」应 keep。将 “offered but not admitted” 译为「已提交并获采纳」应 revise，因为否定丢失，应为「已提交但未获采纳」。
 
 场景：{scene}
 上下文：{context}
@@ -182,10 +181,11 @@ def subscription_models(config: dict, cancel: Event = None) -> list[dict]:
 
 
 class _TransportError(TranslationError):
-    def __init__(self, message, retryable=False, retry_after=0.0):
+    def __init__(self, message, retryable=False, retry_after=0.0, http_status=None):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+        self.http_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -303,7 +303,7 @@ def _retry_after(headers):
 def _http_error(error):
     status = error.code
     if 300 <= status < 400:
-        return _TransportError(f"服务返回 HTTP {status} 重定向。请填写目标服务的实际 API 地址。")
+        return _TransportError(f"服务返回 HTTP {status} 重定向。请填写目标服务的实际 API 地址。", http_status=status)
     messages = {
         400: "请检查语言、模型和请求设置。",
         401: "身份验证失败，请检查 API 密钥。",
@@ -318,7 +318,7 @@ def _http_error(error):
     }
     retryable = status in {408, 429} or 500 <= status < 600
     message = messages.get(status, "服务暂时不可用。" if retryable else "服务拒绝了请求。")
-    return _TransportError(f"HTTP {status}。{message}", retryable, _retry_after(error.headers))
+    return _TransportError(f"HTTP {status}。{message}", retryable, _retry_after(error.headers), http_status=status)
 
 
 def _read_response(request, timeout, stop):
@@ -416,10 +416,26 @@ def _request_json(provider, url, headers, config, cancel, payload=None):
             return _request_once(request, timeout, cancel)
         except _TransportError as error:
             if not error.retryable or attempt >= retries:
-                raise TranslationError(f"{provider} 请求失败。{error}") from None
+                failure = TranslationError(f"{provider} 请求失败。{error}")
+                failure.http_status = error.http_status
+                raise failure from None
             delay = min(60.0, max(error.retry_after, 0.5 * 2 ** attempt))
             if cancel.wait(delay):
                 _check_cancel(cancel)
+            try:
+                import run_log
+                category = run_log.classify(error)
+                fields = {'attempt': attempt + 1, 'error': category}
+                if category == 'http':
+                    status = re.search(r'\bHTTP\s+([1-5]\d\d)\b', str(error), re.I)
+                    if status:
+                        fields['http_status'] = int(status.group(1))
+                batch = run_log.current_batch()
+                if batch is not None:
+                    fields['batch'] = batch
+                run_log.write('http_retry', **fields)
+            except Exception:
+                pass
 
 
 def _placeholder_pattern(entry):
@@ -680,6 +696,21 @@ def _llm_text(entries, config, target, mode):
     if config.get("retry_feedback"):
         rendered = ("本次仅处理待处理列表中的条目。retry_feedback 由程序提供，"
                     "说明此条上次未通过的检查。按原文和复核要求重新作答，并修复所列问题。\n\n" + rendered)
+    if any("inline" in entry.get("variable_types", ()) for entry in entries):
+        if _english_ui(config):
+            note = ("For inline UI entries, each numbered placeholder stands for a separate on-screen element. "
+                    "Read any label in the context to understand the assembled sentence. Keep the placeholder itself. "
+                    "Do not copy the label or add a second unit. A control can be the subject of an action. "
+                    "In courtroom instructions, identify the party and the action described. For example, pointing "
+                    "to a gap in the evidence can mean drawing the jury’s attention to it. Preserve the burden of proof. "
+                    "When reviewing, keep equivalent wording and correct only material changes in meaning.")
+        else:
+            note = ("跨控件条目的编号占位符代表独立显示的界面元素。先把上下文给出的标签代入理解整句，"
+                    "输出时仍写占位符，不抄入标签，不重复单位。按钮作主语时，按点击后的效果理解。"
+                    "庭审指引要辨明诉讼角色和言语行为。例如，结案陈词中 point at 证据缺口可能指提请陪审团注意，"
+                    "别误解为手势。中文里指代辩方或控方时优先明确角色，保留原有举证责任。"
+                    "复核时只修正实质误解，同义表达应保留。")
+        rendered = note + "\n\n" + rendered
     if mode == "suggestions":
         return rendered
     return _MODE_PROMPTS[mode] + "\n\n" + rendered
