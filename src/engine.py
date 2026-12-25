@@ -1,6 +1,7 @@
 """Translation adapters and batch validation for Attorney Adventure Translator."""
 
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import escape, unescape
@@ -17,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from messages import DEFAULT_REVIEW_PROMPT_EN
+from messages import DEFAULT_REVIEW_PROMPT_EN, LEGACY_DEFAULT_REVIEW_PROMPT_EN
 import chatgpt_plan
 
 
@@ -45,9 +46,28 @@ DEFAULT_PROMPT = """你负责《Attorney Adventure》的法律题材本地化。
 术语表：{glossary}
 待处理条目：{text}"""
 
-DEFAULT_REVIEW_PROMPT = """复核《Attorney Adventure》从 {source_language} 到 {target_language} 的现有译文。逐项对照 source 和 current，保留准确、自然且符合语境的现有文字。发现可明确指出的问题时，给出整条修订译文和简短理由。一条内容有多个问题时，在同一份修订中解决，并概括主要改动。
+LEGACY_DEFAULT_REVIEW_PROMPT = """复核《Attorney Adventure》从 {source_language} 到 {target_language} 的现有译文。逐项对照 source 和 current，保留准确、自然且符合语境的现有文字。发现可明确指出的问题时，给出整条修订译文和简短理由。一条内容有多个问题时，在同一份修订中解决，并概括主要改动。
 先核对法律意义和程序阶段。区分双方诉讼角色、起诉与定罪、证词与事实认定、提交与采纳证物、排除证据与降低其证明力、程序裁定与实体判决。保留举证责任和证明标准、主张的确信程度、证人亲历与传闻的区别，以及语气中的否认、保留和不确定性。制度或指代本身含混时，保留其含混程度。
 逐项检查否定范围、条件与例外、人物、数字、时间、顺序、证物编号、引文及术语一致性。保留证词与证据的有意矛盾、口误、用词不当及双关。只据原文和上下文判断修订，守住该场景已经揭示的信息。保留全部占位符、格式标记及有意义的换行。
+
+场景：{scene}
+上下文：{context}
+术语表：{glossary}
+待复核条目：{text}"""
+
+DEFAULT_REVIEW_PROMPT = """复核《Attorney Adventure》从 {source_language} 到 {target_language} 的现有译文。逐项对照 source 和 current，默认保留现有译文（keep）。只在能据原文或给定上下文指出具体且实质的问题时，才建议修订（revise）。措辞、语序和风格虽有其他写法，但含义、语气和可读性已经足够时，保留原译。证据不足、法域不明或无法确定修订更准确时，也保留原译。整批都可判为 keep。
+
+优先检查三类实质问题：
+1. 法律意义或程序变化，例如混淆指控与定罪、证词与事实认定、提交与采纳证物，或改变举证责任、证明标准、主张的确定程度。
+2. 案情或推理线索变化，例如误译否定、条件、例外、人名、指代、日期、数字、事件顺序或证物编号。保留原文中的矛盾、口误、双关和有意含混，以及玩家在当前阶段能知道的信息。
+3. 明显妨碍理解或使用的问题，例如漏掉关键信息、句意难以解读、同一人物或证物因译名混用而被误认为不同对象，或少了占位符、控制标记、有意义的换行。
+
+需要修订时，只改解决实质问题所必需的部分，保留原译已正确的措辞、语气和格式。给出完整修订译文，理由点明具体错误及其影响。
+
+判断示例（以简体中文为例）：
+- keep：“I saw him leave.” 译为「我看见他离开了。」已有相同含义，无需改成「我看到他走了。」
+- revise：“The exhibit was offered, but not admitted.” 译为「证物已提交并获采纳。」最小修订为「证物已提交，但未获采纳。」原译反转了证物的程序状态。
+- keep：原文的 “they” 指代不明，而译文保留了这种含混。即使某个人物看似最有可能，也保留原译。
 
 场景：{scene}
 上下文：{context}
@@ -93,6 +113,13 @@ _HTML_MARKER = re.compile(r"<span\b[^>]*>\s*ATPH(\d+)\s*</span\s*>", re.IGNORECA
 
 class TranslationError(RuntimeError):
     """An error suitable for displaying in the application."""
+
+
+@dataclass
+class BatchResult:
+    accepted: dict
+    rejected: dict[str, str]
+    drafts: dict = field(default_factory=dict)
 
 
 class CancelledError(TranslationError):
@@ -425,7 +452,7 @@ def _validate_result(entries, result):
 
 def _validated_translation(entry, translation, ordinal):
     source = entry["source"]
-    if not isinstance(translation, str) or (source.strip() and not translation.strip()):
+    if not isinstance(translation, str) or "\0" in translation or (source.strip() and not translation.strip()):
         raise TranslationError(f"第 {ordinal} 项的译文为空或格式无效。")
     pattern = _placeholder_pattern(entry)
     if Counter(pattern.findall(source)) != Counter(pattern.findall(translation)):
@@ -568,10 +595,14 @@ def _llm_text(entries, config, target, mode):
     contexts = []
     scenes = []
     references = {}
+    review_targets = {(entry["source"], entry.get("context")) for entry in entries} if mode == "suggestions" else set()
     include_neighbors = mode in {"context", "suggestions"}
     context_by_id = {window["id"]: window for window in config.get("batch_context", [])} if include_neighbors else {}
     for entry in entries:
         row = {"id": entry["id"], "source": entry["source"]}
+        feedback = config.get("retry_feedback", {}).get(entry["id"])
+        if feedback:
+            row["retry_feedback"] = feedback
         tokens = _placeholder_pattern(entry).findall(entry["source"])
         if tokens:
             row["placeholders"] = tokens
@@ -583,6 +614,8 @@ def _llm_text(entries, config, target, mode):
                     numbers = []
                     for neighbor in window[side]:
                         ref = (neighbor["source"], neighbor["context"])
+                        if ref in review_targets:
+                            continue
                         numbers.append(references.setdefault(ref, len(references) + 1))
                     if numbers:
                         context[side] = numbers
@@ -601,6 +634,8 @@ def _llm_text(entries, config, target, mode):
     if mode == "suggestions":
         default = DEFAULT_REVIEW_PROMPT_EN if _english_ui(config) else DEFAULT_REVIEW_PROMPT
         template = _setting(config, "review_prompt") or default
+        if template in (LEGACY_DEFAULT_REVIEW_PROMPT, LEGACY_DEFAULT_REVIEW_PROMPT_EN):
+            template = default
     else:
         template = _setting(config, "prompt") or DEFAULT_PROMPT
     try:
@@ -630,6 +665,9 @@ def _llm_text(entries, config, target, mode):
     if "{text}" not in template:
         label = "待复核条目：" if mode == "suggestions" else "待处理条目："
         rendered += "\n\n" + label + fields["text"]
+    if config.get("retry_feedback"):
+        rendered = ("本次仅处理待处理列表中的条目。retry_feedback 由程序提供，"
+                    "说明此条上次未通过的检查。按原文和复核要求重新作答，并修复所列问题。\n\n" + rendered)
     if mode == "suggestions":
         return rendered
     return _MODE_PROMPTS[mode] + "\n\n" + rendered
@@ -718,7 +756,7 @@ def model_request_options(provider, model, config):
     return options | extra
 
 
-def _llm_rows(provider, response, entries, key):
+def _llm_rows(provider, response, entries, key, *, partial=False):
     is_review = key == "reviews"
     content_name = "复核结果" if is_review else "译文"
     action = "复核" if is_review else "译文"
@@ -728,9 +766,9 @@ def _llm_rows(provider, response, entries, key):
     except (KeyError, TypeError, IndexError):
         raise TranslationError(f"{provider} 响应中缺少{content_name}。") from None
     finish = choice.get("finish_reason")
-    if finish == "length":
+    if finish == "length" and not partial:
         raise TranslationError(f"{provider} 输出达到长度上限，请减小批次或提高输出 Token 上限。")
-    if finish is not None and finish != "stop":
+    if finish is not None and finish != "stop" and not (partial and finish == "length"):
         raise TranslationError(f"{provider} 未完成本批次{action}。")
     if not isinstance(content, str):
         raise TranslationError(f"{provider} 返回了无效的{content_name}内容。")
@@ -738,16 +776,87 @@ def _llm_rows(provider, response, entries, key):
     fence = re.fullmatch(r"```(?:json)?\s*\n(.*)\n\s*```", content, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         content = fence[1]
+    pairs_hook = _unique_fields
+    if partial:
+        def pairs_hook(pairs):
+            result = dict(pairs)
+            return result if len(result) == len(pairs) else None
     try:
-        rows = json.loads(content, object_pairs_hook=_unique_fields)[key]
+        rows = json.loads(content, object_pairs_hook=pairs_hook)[key]
     except (ValueError, RecursionError, KeyError, TypeError):
+        if partial and finish == "length":
+            rows = _complete_rows_before_cutoff(content, key, pairs_hook)
+            if rows:
+                return rows
         raise TranslationError(f"{provider} 返回的{content_name} JSON 格式无效。") from None
+    if partial and isinstance(rows, list):
+        return rows
     if not isinstance(rows, list) or len(rows) != len(entries):
         raise TranslationError("复核条目数量与本批次不一致。" if is_review else "译文条目数量与本批次不一致。")
     for ordinal, (entry, row) in enumerate(zip(entries, rows, strict=True), 1):
         if not isinstance(row, dict) or row.get("id") != entry["id"]:
             raise TranslationError(f"第 {ordinal} 项的{action} ID 与原文不一致。")
     return rows
+
+
+def _complete_rows_before_cutoff(content, key, pairs_hook):
+    """Recover complete array objects preceding a reported output cutoff."""
+    start = re.match(r'\s*(?:```(?:json)?\s*)?\{\s*"' + key + r'"\s*:\s*\[', content, re.I)
+    if start is None:
+        return []
+    decoder = json.JSONDecoder(object_pairs_hook=pairs_hook)
+    rows = []
+    tail = content[start.end():].lstrip()
+    while tail.startswith("{"):
+        try:
+            row, end = decoder.raw_decode(tail)
+        except (ValueError, RecursionError):
+            break
+        rows.append(row)
+        tail = tail[end:].lstrip()
+        if not tail.startswith(","):
+            break
+        tail = tail[1:].lstrip()
+    return rows
+
+
+def _partial_llm_result(provider, response, entries, key, validate):
+    try:
+        rows = _llm_rows(provider, response, entries, key, partial=True)
+    except TranslationError as error:
+        return BatchResult({}, {entry["id"]: str(error) for entry in entries})
+
+    indexed = {}
+    duplicates = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        identifier = row["id"]
+        if identifier in indexed:
+            duplicates.add(identifier)
+        indexed[identifier] = row
+
+    accepted, rejected = {}, {}
+    for ordinal, entry in enumerate(entries, 1):
+        identifier = entry["id"]
+        if identifier in duplicates:
+            rejected[identifier] = "返回中存在重复的条目 ID。请为此 ID 仅返回一项。"
+        elif identifier not in indexed:
+            rejected[identifier] = "未返回带有正确 ID 的有效条目。请逐字保留此 ID。"
+        else:
+            try:
+                accepted[identifier] = validate(entry, indexed[identifier], ordinal)
+            except TranslationError as error:
+                reason = str(error)
+                if "占位符" in reason:
+                    expected = Counter(_placeholder_pattern(entry).findall(entry["source"]))
+                    reason += " 占位符及出现次数应为 " + json.dumps(expected, ensure_ascii=False) + "。"
+                if "复核状态或内容无效" in reason:
+                    reason += " keep 的 translation 和 reason 都填空字符串，revise 两项都必填。"
+                if "修订译文与现有译文相同" in reason:
+                    reason += " 没有实质修订时请返回 keep。"
+                rejected[identifier] = reason
+    return BatchResult(accepted, rejected)
 
 
 def _llm_settings(provider, config):
@@ -804,6 +913,9 @@ def _llm_request(provider, config, cancel, system_prompt, user_prompt):
 
 def _llm_translate(provider, entries, target, config, cancel, mode):
     response = _llm_request(provider, config, cancel, _SYSTEM_PROMPT, _llm_text(entries, config, target, mode))
+    if config.get("accept_partial_results"):
+        return _partial_llm_result(provider, response, entries, "translations",
+                                   lambda entry, row, ordinal: _validated_translation(entry, row.get("translation"), ordinal))
     rows = _llm_rows(provider, response, entries, "translations")
     return _validate_result(entries, {row["id"]: row.get("translation") for row in rows})
 
@@ -824,6 +936,19 @@ def validate_review_config(config: dict) -> None:
     _setting(config, "review_prompt")
 
 
+def _review_row(entry, row, ordinal):
+    status, translation, reason = (row.get(field) for field in ("status", "translation", "reason"))
+    if status == "revise" and all(isinstance(value, str) and value.strip() and "\0" not in value
+                                  for value in (translation, reason)):
+        translation = _validated_translation(entry, translation, ordinal)
+        reason = reason.strip()
+        if translation == entry["translation"]:
+            raise TranslationError(f"第 {ordinal} 项的修订译文与现有译文相同。")
+    elif status != "keep" or translation != "" or reason != "":
+        raise TranslationError(f"第 {ordinal} 项的复核状态或内容无效。")
+    return {"translation": translation, "reason": reason}
+
+
 def review(entries: list[dict], target: str, config: dict, cancel: Event) -> dict[str, dict]:
     """Return validated suggestions for a batch of existing translations."""
     _check_cancel(cancel)
@@ -842,19 +967,13 @@ def review(entries: list[dict], target: str, config: dict, cancel: Event) -> dic
     reason_language = "English" if _english_ui(config) else "简体中文"
     system_prompt = _REVIEW_SYSTEM_PROMPT + f" reason 字段使用 {reason_language}。"
     response = _llm_request(provider, config, cancel, system_prompt, _llm_text(entries, config, target, "suggestions"))
+    if config.get("accept_partial_results"):
+        result = _partial_llm_result(provider, response, entries, "reviews", _review_row)
+        _check_cancel(cancel)
+        return result
     rows = _llm_rows(provider, response, entries, "reviews")
-    result = {}
-    for ordinal, (entry, row) in enumerate(zip(entries, rows, strict=True), 1):
-        status, translation, reason = (row.get(field) for field in ("status", "translation", "reason"))
-        if status == "revise" and all(isinstance(value, str) and value.strip() and "\0" not in value
-                                      for value in (translation, reason)):
-            translation = _validated_translation(entry, translation, ordinal)
-            reason = reason.strip()
-            if translation == entry["translation"]:
-                raise TranslationError(f"第 {ordinal} 项的修订译文与现有译文相同。")
-        elif status != "keep" or translation != "" or reason != "":
-            raise TranslationError(f"第 {ordinal} 项的复核状态或内容无效。")
-        result[entry["id"]] = {"translation": translation, "reason": reason}
+    result = {entry["id"]: _review_row(entry, row, ordinal)
+              for ordinal, (entry, row) in enumerate(zip(entries, rows, strict=True), 1)}
     _check_cancel(cancel)
     return result
 
@@ -886,6 +1005,7 @@ def translate(entries: list[dict], target: str, config: dict, cancel: Event) -> 
             # Check the second service before spending quota on the first pass.
             secondary = {name: config[name] for name in ("source_language", "glossary", "prompt", "timeout", "retries")
                          if name in config} | secondary
+            secondary.update({name: config[name] for name in ("accept_partial_results", "retry_feedback") if name in config})
             if secondary["provider"] == chatgpt_plan.PROVIDER:
                 _subscription_settings(secondary)
             else:
@@ -894,12 +1014,19 @@ def translate(entries: list[dict], target: str, config: dict, cancel: Event) -> 
                 if not model:
                     raise TranslationError("请填写润色服务的模型名称。")
                 model_request_options(secondary["provider"], model, secondary)
-        result = _traditional_translate(provider, active, target, config, cancel)
+        drafts = config.get("retry_drafts", {}) if mode == "hybrid" else {}
+        untranslated = [entry for entry in active if entry["id"] not in drafts]
+        result = drafts | (_traditional_translate(provider, untranslated, target, config, cancel) if untranslated else {})
         if mode == "hybrid":
             _check_cancel(cancel)
             draft_entries = [dict(entry, translation="", previous=result[entry["id"]]) for entry in active]
+            drafts = result
             result = _llm_translate(secondary["provider"], draft_entries, target, secondary, cancel, "review")
     _check_cancel(cancel)
+    if isinstance(result, BatchResult):
+        accepted = {entry["id"]: result.accepted.get(entry["id"], entry["source"])
+                    for entry in entries if entry["id"] not in result.rejected}
+        return BatchResult(accepted, result.rejected, {key: drafts[key] for key in result.rejected} if mode == "hybrid" else {})
     return {entry["id"]: result.get(entry["id"], entry["source"]) for entry in entries}
 
 

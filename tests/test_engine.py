@@ -100,6 +100,47 @@ class ReviewTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_partial_translation_matches_ids_and_rejects_bad_placeholders(self):
+        data = [entry("first"), entry("second", "The witness saw it.")]
+        config = {"provider": "Ollama", "model": "test", "accept_partial_results": True}
+        response = completion([("second", "证人看见了。"), ("first", "证人看到了证物。")])
+        with patch.object(engine, "_llm_request", return_value=response):
+            result = engine.translate(data, "zh-CN", config, Event())
+        self.assertEqual(result.accepted, {"second": "证人看见了。"})
+        self.assertIn('"{0}": 1', result.rejected["first"])
+        retry = engine._llm_text(data[:1], config | {"retry_feedback": result.rejected}, "zh-CN", "quick")
+        self.assertIn('"retry_feedback"', retry)
+        self.assertNotIn(data[1]["source"], retry)
+
+    def test_partial_cutoff_salvages_complete_rows_and_rejects_duplicate_ids(self):
+        data = [entry(key, "Order.") for key in ("a", "b", "c")]
+        config = {"provider": "Ollama", "model": "test", "accept_partial_results": True}
+        content = '{"translations":[{"id":"a","translation":"裁定"},{"id":"a","translation":"命令"},' \
+                  '{"id":"b","translation":"命令"},{"id":"c","translation":"命'
+        response = {"choices": [{"finish_reason": "length", "message": {"content": content}}]}
+        with patch.object(engine, "_llm_request", return_value=response):
+            result = engine.translate(data, "zh-CN", config, Event())
+        self.assertEqual(result.accepted, {"b": "命令"})
+        self.assertIn("重复", result.rejected["a"])
+        self.assertIn("未返回", result.rejected["c"])
+
+    def test_partial_hybrid_keeps_the_original_draft_for_retry(self):
+        data = [entry()]
+        config = {"provider": "DeepL Pro", "api_key": "fake", "mode": "hybrid",
+                  "secondary": {"provider": "Ollama", "model": "test"}, "accept_partial_results": True}
+        first = completion([("line-1", "证人。")])
+        second = completion([("line-1", "证人看见了证物 {0}。")])
+        with (patch.object(engine, "_traditional_translate", return_value={"line-1": "初稿 {0}"}) as traditional,
+              patch.object(engine, "_llm_request", side_effect=[first, second]) as request):
+            partial = engine.translate(data, "zh-CN", config, Event())
+            result = engine.translate(data, "zh-CN", config | {
+                "retry_drafts": partial.drafts, "retry_feedback": partial.rejected,
+            }, Event())
+        traditional.assert_called_once()
+        self.assertIn('初稿 {0}', request.call_args.args[-1])
+        self.assertIn('"retry_feedback"', request.call_args.args[-1])
+        self.assertEqual(result.accepted, {"line-1": "证人看见了证物 {0}。"})
+
     def test_deepl_masks_and_restores_xml_with_whitespace(self):
         data = [entry(source="  A < B, {0} and {0}.\n"), entry("line-2", "\t")]
         for provider, hostname in (("DeepL Free", "api-free.deepl.com"), ("DeepL Pro", "api.deepl.com")):

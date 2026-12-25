@@ -194,9 +194,8 @@ def _locked(directory, cancel):
     except OSError:
         raise PlanError("无法访问 Windows 中的 ChatGPT 登录记录。") from None
     with lock:
-        if lock.tell() == 0:
-            lock.write(b"\0")
-            lock.flush()
+        # Windows can lock bytes beyond EOF. Writing a seed byte here races
+        # another process that has already locked the same byte.
         deadline = monotonic() + 25
         while True:
             _check(cancel)

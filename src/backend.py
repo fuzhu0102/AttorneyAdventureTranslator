@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 import errno
@@ -305,13 +305,31 @@ def _translation_batches(scanned, pending, config, *, review=False):
 
 
 def _review_batches(scanned, pending, config):
-    by_segment = config.get("review_scope") == "segment"
-    groups = game.review_groups(scanned, pending) if by_segment else (pending,)
-    tuning = dict(config, mode="context", batch_context=[],
-                  batch_size=100 if by_segment else 1,
-                  context_depth=config.get("review_context_depth", 12))
-    for group in groups:
-        yield from _translation_batches(scanned, group, tuning, review=True)
+    depth = max(0, min(30, int(config.get("review_context_depth", 12))))
+    tuning = dict(config, mode="context", batch_context=[], batch_size=1, context_depth=depth)
+    if config.get("review_scope") == "segment":
+        for group in game.review_groups(scanned, pending):
+            yield group, dict(tuning, batch_context=game.batch_context(scanned, group, depth) if depth else [])
+    else:
+        yield from _translation_batches(scanned, pending, tuning, review=True)
+
+
+def _result_parts(batch, result):
+    expected = {entry["id"] for entry in batch}
+    if isinstance(result, dict):
+        accepted, rejected, drafts = result, {}, {}
+    else:
+        accepted, rejected = result.accepted, result.rejected
+        drafts = getattr(result, "drafts", {})
+    if accepted.keys() & rejected.keys() or (accepted.keys() | rejected.keys()) != expected:
+        raise ValueError("返回的条目与原文不一致。")
+    return accepted, rejected, drafts
+
+
+def _with_row_context(config, ids):
+    if "batch_context" not in config:
+        return config
+    return dict(config, batch_context=[window for window in config["batch_context"] if window["id"] in ids])
 
 
 def _run_batches(batches, action, consume, config, cancel, progress, *, total, review=False):
@@ -321,28 +339,48 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
     count_label = "已复核" if review else "已保存"
     progress(0, total, "正在复核首批译文…" if review else "正在翻译首批文本…")
     workers = max(2, min(8, int(config.get("concurrency", 2)))) if config.get("parallel") else 1
+    retries = deque()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         running = {}
         while True:
-            while len(running) < workers and not cancel.is_set() and not quota_reached and streak < 3:
-                request = next(batches, None)
-                if request is None:
+            while len(running) < workers and not cancel.is_set() and not quota_reached:
+                # Account for completed quota errors before dispatching another batch.
+                if any(task.done() for task in running):
                     break
-                batch, batch_config = request
+                if retries:
+                    batch, batch_config, retries_left = retries.popleft()
+                else:
+                    request = next(batches, None) if streak < 3 else None
+                    if request is None:
+                        break
+                    batch, batch_config = request
+                    retries_left = 2
                 task = pool.submit(action, batch, batch_config)
-                running[task] = (batch, batch_config)
+                running[task] = (batch, batch_config, retries_left)
             if not running:
                 break
             task = next(as_completed(running))
-            batch, batch_config = running.pop(task)
+            batch, batch_config, retries_left = running.pop(task)
             try:
-                result = task.result()
-                if set(result) != {entry["id"] for entry in batch}:
-                    raise ValueError("返回的条目与原文不一致。")
-                saved = consume(batch, result, batch_config)
-                done += saved
-                failed += len(batch) - saved
+                accepted, rejected, drafts = _result_parts(batch, task.result())
+                if accepted:
+                    accepted_rows = [entry for entry in batch if entry["id"] in accepted]
+                    saved = consume(accepted_rows, accepted, _with_row_context(batch_config, accepted))
+                    done += saved
+                    failed += len(accepted_rows) - saved
                 streak = 0
+                if rejected and not cancel.is_set() and not quota_reached:
+                    if retries_left:
+                        rows = [entry for entry in batch if entry["id"] in rejected]
+                        previous_drafts = batch_config.get("retry_drafts", {})
+                        retry_drafts = {key: drafts.get(key, previous_drafts.get(key)) for key in rejected
+                                        if key in drafts or key in previous_drafts}
+                        retry_config = dict(_with_row_context(batch_config, rejected),
+                                            retry_feedback=rejected, retry_drafts=retry_drafts)
+                        retries.append((rows, retry_config, retries_left - 1))
+                    else:
+                        failed += len(rejected)
+                        error = next(iter(rejected.values()))[:250]
             except Exception as exc:
                 if not cancel.is_set():
                     if isinstance(exc, engine.SubscriptionQuotaError):
@@ -498,11 +536,11 @@ class Project:
                    and (force or not x["translation"])]
         if not pending:
             return "没有需要翻译的条目。"
-        if force:
-            with self._database() as db:
-                db.executemany("INSERT OR IGNORE INTO pending VALUES (?,?,?)",
-                               ((self.target, self.scan.fingerprint, x["id"]) for x in pending))
-            self.unfinished_ids.update(x["id"] for x in pending)
+        with self._database() as db:
+            db.executemany("INSERT OR IGNORE INTO pending VALUES (?,?,?)",
+                           ((self.target, self.scan.fingerprint, x["id"]) for x in pending))
+        self.unfinished_ids.update(x["id"] for x in pending)
+        config = dict(config, accept_partial_results=True)
         return _run_batches(
             _translation_batches(self.scan, pending, config),
             lambda batch, settings: engine.translate(batch, self.target, settings, cancel),
@@ -564,6 +602,7 @@ class Project:
     def review(self, config, cancel, progress):
         if config.get("mode") == "hybrid":
             config = config | config["secondary"]
+        config = dict(config, accept_partial_results=True)
         engine.validate_review_config(config)
         pending = self._queue_review()
         if not pending:

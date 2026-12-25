@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable
+from copy import deepcopy
 from hashlib import sha256
 from html import escape
 from math import ceil
@@ -54,6 +55,85 @@ PRESETS = {
     "法庭对白": "\n庭审用语要准确，证词与反驳要清晰。保留人物之间的语气差异及对白节奏。",
     "界面与菜单": "\n界面文案尽量简短自然，按钮使用清晰的动词，同一功能的名称始终一致。",
 }
+SERVICE_OPTIONS = {
+    "api_key": "", "remember": False, "region": "", "base_url": "", "model": "", "llm_params": {}, "llm_extra": {},
+}
+PROFILE_NUMBERS = {
+    "timeout": (5, 600, 60), "retries": (0, 8, 2), "batch_size": (1, 100, 20),
+    "concurrency": (2, 8, 2), "context_depth": (0, 30, 4), "review_context_depth": (0, 30, 12),
+}
+
+
+def preset_text(preset: str, code: str, *, legacy: bool = False) -> str:
+    if code == "en":
+        prompt = messages.LEGACY_DEFAULT_PROMPT_EN if legacy else messages.DEFAULT_PROMPT_EN
+        return prompt + ENGLISH.get(PRESETS[preset], PRESETS[preset])
+    prompt = engine.LEGACY_DEFAULT_PROMPT if legacy else engine.DEFAULT_PROMPT
+    return prompt + PRESETS[preset]
+
+
+BUILTIN_PRESETS = {preset_text(name, code, legacy=legacy): name
+                   for name in PRESETS for code in ("zh-CN", "en") for legacy in (False, True)}
+
+
+def profile_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n").replace("\u00a0", " ")
+
+
+def normalize_service(provider: str, source: dict) -> dict:
+    options = {key: str(source.get(key) or "").strip() for key in ("api_key", "region", "base_url", "model")}
+    options["remember"] = bool(source.get("remember"))
+    params = deepcopy(source.get("llm_params") or {})
+    extra = deepcopy(source.get("llm_extra") or {})
+    if provider == SUBSCRIPTION:
+        options.update(api_key="", remember=False, region="", base_url="")
+        params = {key: params[key] for key in ("reasoning_effort", "thinking") if key in params}
+        extra = {}
+    elif provider in engine.LLM_PROVIDERS and "llm_params" not in source and "temperature" in source:
+        legacy = engine.model_request_options(provider, options["model"], {"temperature": source["temperature"]})
+        if "temperature" in legacy:
+            params["temperature"] = legacy["temperature"]
+        if "thinking" in legacy:
+            params["thinking"] = "off"
+    return options | {"llm_params": params, "llm_extra": extra}
+
+
+def normalize_service_slot(source: dict, providers: list[str]) -> dict:
+    provider = source.get("provider")
+    if provider not in providers:
+        provider = providers[0]
+    inactive = {}
+    for name, options in (source.get("provider_options") or {}).items():
+        if name in providers and name != provider:
+            normalized = normalize_service(name, options)
+            if normalized != SERVICE_OPTIONS:
+                inactive[name] = normalized
+    return {"provider": provider, **normalize_service(provider, source), "provider_options": inactive}
+
+
+def normalize_profile(source: dict) -> dict:
+    normalized = dict(source)
+    normalized.update(normalize_service_slot(source, engine.PROVIDERS))
+    normalized.pop("temperature", None)
+    normalized["secondary"] = normalize_service_slot(source.get("secondary") or {}, engine.LLM_PROVIDERS)
+    mode = source.get("mode")
+    if mode == "review":
+        mode = "context" if normalized["provider"] in engine.LLM_PROVIDERS else "quick"
+    normalized["mode"] = mode if mode in ("quick", "context", "hybrid") else "quick"
+    normalized["parallel"] = bool(source.get("parallel"))
+    scope = source.get("review_scope")
+    normalized["review_scope"] = scope if scope in ("single", "segment") else "single"
+    for name, (low, high, default) in PROFILE_NUMBERS.items():
+        normalized[name] = min(high, max(low, int(source.get(name, default))))
+    prompt = profile_text(str(source.get("prompt", engine.DEFAULT_PROMPT)))
+    builtin = BUILTIN_PRESETS.get(prompt)
+    normalized["prompt"] = preset_text(builtin, "zh-CN") if builtin else prompt
+    review_prompt = profile_text(str(source.get("review_prompt", engine.DEFAULT_REVIEW_PROMPT)))
+    review_defaults = (engine.LEGACY_DEFAULT_REVIEW_PROMPT, messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN,
+                       messages.DEFAULT_REVIEW_PROMPT_EN)
+    normalized["review_prompt"] = engine.DEFAULT_REVIEW_PROMPT if review_prompt in review_defaults else review_prompt
+    normalized["glossary"] = profile_text(str(source.get("glossary") or ""))
+    return normalized
 
 
 STYLE = """
@@ -85,6 +165,8 @@ QLabel#Status { background: #e5edf9; color: #234474; padding: 7px 11px; border-r
 QLabel#Status[level="ready"] { background: #def3ec; color: #165743; }
 QLabel#Status[level="error"] { background: #fbe8e5; color: #91352d; }
 QLabel#Status[level="busy"] { background: #e6edfe; color: #264595; }
+QLabel#ProfileStatus { color: #186448; font-size: 12px; font-weight: 700; }
+QLabel#ProfileStatus[state="dirty"] { color: #ad2c35; }
 QPushButton {
     color: #243655; background: #fff; border: 1px solid #bdc9dd;
     border-radius: 7px; padding: 7px 13px; min-height: 20px;
@@ -488,14 +570,20 @@ class ReviewSuggestions(QDialog):
 
 
 class ServiceFields(QWidget):
+    edited = Signal()
+
     def __init__(self, parent: QWidget, *, secondary: bool = False):
         super().__init__(parent)
         self.owner = parent
         self.form = form()
         self.setLayout(self.form)
         self.provider = QComboBox()
-        for name in engine.LLM_PROVIDERS if secondary else engine.PROVIDERS:
+        self.providers = engine.LLM_PROVIDERS if secondary else engine.PROVIDERS
+        for name in self.providers:
             self.provider.addItem(tr("使用 ChatGPT 订阅") if name == SUBSCRIPTION else name, name)
+        self._active_provider = self.provider.currentData()
+        self._provider_options = {}
+        self._loading = False
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.key.setPlaceholderText(tr("粘贴服务提供的密钥"))
@@ -551,19 +639,24 @@ class ServiceFields(QWidget):
         form_row(self.form, "模型", self.model_row, self.model)
         self.form.addRow("", row(with_help(self.test, "测试连接"), 1))
         self.provider.currentIndexChanged.connect(self.provider_changed)
+        for field in (self.key, self.model, self.region, self.base_url):
+            field.textChanged.connect(self.field_edited)
+        self.remember.toggled.connect(self.field_edited)
         self.refresh()
 
     def provider_changed(self) -> None:
-        self.key.clear()
-        self.model.clear()
-        self.region.clear()
-        self.base_url.clear()
-        self.remember.setChecked(False)
-        self.llm_params = {}
-        self.llm_extra = {}
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.show_key.setText(tr("显示"))
+        previous = self.values()
+        previous_provider = previous.pop("provider")
+        if previous != SERVICE_OPTIONS:
+            self._provider_options[previous_provider] = previous
+        self._active_provider = self.provider.currentData()
+        self.display_options(self._provider_options.pop(self._active_provider, SERVICE_OPTIONS))
         self.refresh()
+        self.edited.emit()
+
+    def field_edited(self) -> None:
+        if not self._loading:
+            self.edited.emit()
 
     def toggle_key(self) -> None:
         show = self.key.echoMode() == QLineEdit.EchoMode.Password
@@ -632,28 +725,30 @@ class ServiceFields(QWidget):
             control.setEnabled(connected)
 
     def load(self, values: dict) -> None:
-        set_combo(self.provider, str(values.get("provider", "")))
-        self.key.setText(str(values.get("api_key") or ""))
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.show_key.setText(tr("显示"))
-        self.remember.setChecked(bool(values.get("remember")))
-        self.region.setText(str(values.get("region") or ""))
-        self.base_url.setText(str(values.get("base_url") or ""))
-        self.model.setText(str(values.get("model") or ""))
-        provider = self.provider.currentData()
-        self.llm_params = dict(values.get("llm_params") or {})
-        self.llm_extra = dict(values.get("llm_extra") or {})
-        if provider != SUBSCRIPTION and provider in engine.LLM_PROVIDERS and "llm_params" not in values and "temperature" in values:
-            legacy_config = {"temperature": values["temperature"]}
-            legacy = engine.model_request_options(provider, self.model.text(), legacy_config)
-            if "temperature" in legacy:
-                self.llm_params["temperature"] = legacy["temperature"]
-            if "thinking" in legacy:
-                self.llm_params["thinking"] = "off"
+        normalized = normalize_service_slot(values, self.providers)
+        self._provider_options = normalized.pop("provider_options")
+        self._active_provider = normalized.pop("provider")
+        blocked = self.provider.blockSignals(True)
+        set_combo(self.provider, self._active_provider)
+        self.provider.blockSignals(blocked)
+        self.display_options(normalized)
         self.refresh()
 
+    def display_options(self, options: dict) -> None:
+        self._loading = True
+        self.key.setText(options["api_key"])
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.show_key.setText(tr("显示"))
+        self.remember.setChecked(options["remember"])
+        self.region.setText(options["region"])
+        self.base_url.setText(options["base_url"])
+        self.model.setText(options["model"])
+        self.llm_params = deepcopy(options["llm_params"])
+        self.llm_extra = deepcopy(options["llm_extra"])
+        self._loading = False
+
     def values(self) -> dict:
-        provider = self.provider.currentData()
+        provider = self._active_provider
         values = {
             "provider": provider, "api_key": self.key.text().strip(),
             "remember": self.remember.isChecked(), "region": self.region.text().strip(),
@@ -665,11 +760,15 @@ class ServiceFields(QWidget):
                           llm_params={key: self.llm_params[key] for key in ("reasoning_effort", "thinking") if key in self.llm_params})
         return values
 
+    def profile_values(self) -> dict:
+        return {**self.values(), "provider_options": deepcopy(self._provider_options)}
+
     def edit_parameters(self) -> None:
         dialog = ModelParameters(self, self.provider.currentData(), self.model.text(),
                                  self.llm_params, self.llm_extra)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.llm_params, self.llm_extra = dialog.values
+            self.edited.emit()
 
 
 class ModelParameters(QDialog):
@@ -764,7 +863,10 @@ class Window(QMainWindow):
         self.settings = backend.load_settings() or {}
         self.ui_language = "en" if self.settings.get("ui_language") == "en" else "zh-CN"
         set_language(QApplication.instance(), self.ui_language)
-        self.profiles = self.settings.get("profiles") or {"默认": {}}
+        loaded_profiles = self.settings.get("profiles") or {"默认": {}}
+        self.profiles = {name: normalize_profile(profile) for name, profile in loaded_profiles.items()}
+        self._saved_profiles = deepcopy(self.profiles)
+        self._loading_profile = False
         self.profile_name = self.settings.get("active_profile", "默认")
         if self.profile_name not in self.profiles:
             self.profile_name = next(iter(self.profiles))
@@ -817,7 +919,7 @@ class Window(QMainWindow):
         folder, target = self.game_folder(), self.target_tag() or self.target.currentText()
         progress = self._progress_state
         bar = self.progress_bar.maximum(), self.progress_bar.value()
-        self.profiles[self.profile_name] = self.collect_profile()
+        self.profiles[self.profile_name] = self.draft_profile()
         self.ui_language = code
         set_language(QApplication.instance(), code)
         old = self.takeCentralWidget()
@@ -838,7 +940,6 @@ class Window(QMainWindow):
                     if selection.isValid():
                         selection_model.select(selection, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
         self.show_progress(progress[0], backend_text=progress[1], **progress[2])
-        self.save_settings()
         old.deleteLater()
         active = self.language_buttons[0 if code == "zh-CN" else 1]
         active.setFocus()
@@ -891,8 +992,6 @@ class Window(QMainWindow):
         return nav
 
     def change_page(self, index: int) -> None:
-        if index != 2 and self.stack.currentIndex() == 2:
-            self.save_settings()
         self.nav_buttons[index].setChecked(True)
         self.stack.setCurrentIndex(index)
         self.refresh()
@@ -1065,8 +1164,18 @@ class Window(QMainWindow):
         self.profile_picker = QComboBox()
         self.profile_picker.setAccessibleName(tr("当前配置方案"))
         self.profile_picker.currentIndexChanged.connect(lambda: self.switch_profile(self.profile_picker.currentData()))
-        layout.addLayout(row(with_help(self.profile_picker, "当前配置方案"),
-                             button(tr("新建…"), self.new_profile), button(tr("重命名…"), self.rename_profile), button(tr("删除…"), self.delete_profile)))
+        self.profile_save_button = button(tr("保存"), self.save_clicked, primary=True)
+        self.profile_save_button.setToolTip(tr("保存所有配置方案的修改"))
+        self.profile_status = label(tr("·已保存"), "ProfileStatus")
+        self.profile_status.setAccessibleName(tr("配置方案状态"))
+        self.other_profile_status = label(tr("其他配置方案有未保存的修改"), "Body", wrap=True)
+        self.other_profile_status.hide()
+        picker_line = row(with_help(self.profile_picker, "当前配置方案"),
+                          self.profile_save_button, button(tr("新建…"), self.new_profile),
+                          button(tr("重命名…"), self.rename_profile), button(tr("删除…"), self.delete_profile))
+        picker_line.setStretch(0, 1)
+        layout.addLayout(picker_line)
+        layout.addLayout(row(self.profile_status, self.other_profile_status, 1))
         page.addWidget(profiles)
 
         service, layout = card(tr("翻译路径"))
@@ -1077,7 +1186,7 @@ class Window(QMainWindow):
         form_row(workflow, "工作模式", self.mode)
         self.mode_hint = label("", "Body", wrap=True)
         workflow.addRow("", self.mode_hint)
-        self.context_depth = self.spin(0, 30, tr(" 条"))
+        self.context_depth = self.spin("context_depth", tr(" 条"))
         self.context_depth.setAccessibleName(tr("前后文各取条数"))
         self.context_note = label("", "Body", wrap=True)
         self.context_note.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -1124,7 +1233,7 @@ class Window(QMainWindow):
         self.review_scope_help = label("", "Body", wrap=True)
         review_fields.addRow("", self.review_scope_help)
         self.review_scope.currentIndexChanged.connect(self.refresh_review_scope)
-        self.review_context_depth = self.spin(0, 30, tr(" 条"))
+        self.review_context_depth = self.spin("review_context_depth", tr(" 条"))
         self.review_context_depth.setToolTip(tr("同一原文序列前后的条数。0 表示只提供待复核条目及其位置。"))
         form_row(review_fields, "前后文各取条数", self.review_context_depth)
         layout.addLayout(review_fields)
@@ -1148,10 +1257,10 @@ class Window(QMainWindow):
 
         advanced, layout = card(tr("请求设置"))
         tuning = form()
-        self.timeout = self.spin(5, 600, tr(" 秒"))
-        self.retries = self.spin(0, 8, tr(" 次"))
-        self.batch_size = self.spin(1, 100, tr(" 条"))
-        self.concurrency = self.spin(2, 8, tr(" 路"))
+        self.timeout = self.spin("timeout", tr(" 秒"))
+        self.retries = self.spin("retries", tr(" 次"))
+        self.batch_size = self.spin("batch_size", tr(" 条"))
+        self.concurrency = self.spin("concurrency", tr(" 路"))
         self.parallel = QCheckBox(tr("同时翻译多个批次"))
         self.parallel.toggled.connect(self.concurrency.setEnabled)
         form_row(tuning, "单次请求超时", self.timeout)
@@ -1162,13 +1271,20 @@ class Window(QMainWindow):
         layout.addLayout(tuning)
         page.addWidget(advanced)
 
-        self.saved_hint = label(tr("未勾选记住密钥时，密钥只用于当前会话。"), "Body", wrap=True)
-        self.saved_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        page.addLayout(row(button(tr("保存设置"), self.save_clicked, primary=True),
-                           with_help(button(tr("打开数据文件夹"), self.open_data_folder), "打开数据文件夹"), self.saved_hint))
+        page.addLayout(row(with_help(button(tr("打开数据文件夹"), self.open_data_folder), "打开数据文件夹"), 1))
         page.addStretch(1)
+        for fields in (self.primary_fields, self.secondary_fields):
+            fields.edited.connect(self.refresh_profile_status)
+        for control in (self.prompt, self.review_prompt, self.glossary):
+            control.textChanged.connect(self.refresh_profile_status)
+        for control in (self.mode, self.review_scope):
+            control.currentIndexChanged.connect(self.refresh_profile_status)
+        for name in PROFILE_NUMBERS:
+            getattr(self, name).valueChanged.connect(self.refresh_profile_status)
+        self.parallel.toggled.connect(self.refresh_profile_status)
 
-    def spin(self, low: int, high: int, suffix: str) -> QSpinBox:
+    def spin(self, setting: str, suffix: str) -> QSpinBox:
+        low, high, _ = PROFILE_NUMBERS[setting]
         control = QSpinBox()
         control.setRange(low, high)
         control.setSuffix(suffix)
@@ -1184,39 +1300,28 @@ class Window(QMainWindow):
         self.profile_picker.blockSignals(blocked)
 
     def load_profile(self) -> None:
-        profile = self.profiles[self.profile_name]
-        self.primary_fields.load({"provider": engine.PROVIDERS[0], **profile})
-        self.secondary_fields.load({"provider": engine.LLM_PROVIDERS[0], **(profile.get("secondary") or {})})
-        mode = str(profile.get("mode") or "quick")
-        if mode == "review":
-            mode = "context" if self.primary_fields.provider.currentData() in engine.LLM_PROVIDERS else "quick"
-        set_combo(self.mode, mode)
-        stored_prompt = str(profile.get("prompt", engine.DEFAULT_PROMPT))
-        for preset in PRESETS:
-            if any(stored_prompt == self.preset_text(preset, language, legacy=legacy)
-                   for language in ("zh-CN", "en") for legacy in (False, True)):
-                stored_prompt = self.preset_text(preset, self.ui_language)
-                set_combo(self.preset, preset)
-                break
-        self.prompt.setPlainText(stored_prompt)
-        review_default = self.default_review_prompt()
-        stored_review = str(profile.get("review_prompt", review_default))
-        if stored_review in (engine.DEFAULT_REVIEW_PROMPT, messages.DEFAULT_REVIEW_PROMPT_EN):
-            stored_review = review_default
-        self.review_prompt.setPlainText(stored_review)
-        set_combo(self.review_scope, str(profile.get("review_scope") or "single"))
-        self.review_context_depth.setValue(int(profile.get("review_context_depth", 12)))
-        self.refresh_review_scope()
-        self.glossary.setPlainText(str(profile.get("glossary") or ""))
-        self.timeout.setValue(int(profile.get("timeout", 60)))
-        self.retries.setValue(int(profile.get("retries", 2)))
-        self.batch_size.setValue(int(profile.get("batch_size", 20)))
-        self.concurrency.setValue(int(profile.get("concurrency", 2)))
-        self.parallel.setChecked(bool(profile.get("parallel", False)))
+        profile = normalize_profile(self.profiles[self.profile_name])
+        self._loading_profile = True
+        self.primary_fields.load(profile)
+        self.secondary_fields.load(profile["secondary"])
+        set_combo(self.mode, profile["mode"])
+        stored_prompt = profile["prompt"]
+        builtin = BUILTIN_PRESETS.get(stored_prompt)
+        set_combo(self.preset, builtin or "默认")
+        self.prompt.setPlainText(preset_text(builtin, self.ui_language) if builtin else stored_prompt)
+        stored_review = profile["review_prompt"]
+        self.review_prompt.setPlainText(self.default_review_prompt() if stored_review == engine.DEFAULT_REVIEW_PROMPT else stored_review)
+        set_combo(self.review_scope, profile["review_scope"])
+        self.glossary.setPlainText(profile["glossary"])
+        for name in PROFILE_NUMBERS:
+            getattr(self, name).setValue(profile[name])
+        self.parallel.setChecked(profile["parallel"])
         self.concurrency.setEnabled(self.parallel.isChecked())
-        self.context_depth.setValue(int(profile.get("context_depth", 4)))
+        self._loading_profile = False
+        self.refresh_review_scope()
         self.refresh_context_depth()
         self.refresh_mode()
+        self.refresh_profile_status()
 
     def refresh_mode(self) -> None:
         if not hasattr(self, "secondary_card") or not hasattr(self, "prompt_card"):
@@ -1259,21 +1364,47 @@ class Window(QMainWindow):
             "secondary": self.secondary_fields.values(),
         }
 
+    def draft_profile(self) -> dict:
+        return normalize_profile({
+            **self.profiles[self.profile_name], **self.collect_profile(), **self.primary_fields.profile_values(),
+            "secondary": self.secondary_fields.profile_values(),
+        })
+
+    def refresh_profile_status(self) -> None:
+        if self._loading_profile:
+            return
+        current = self.draft_profile()
+        structure_changed = self.profiles.keys() != self._saved_profiles.keys()
+        dirty = current != self._saved_profiles.get(self.profile_name) or structure_changed
+        state = "dirty" if dirty else "saved"
+        self.profile_status.setText(tr("·未保存" if dirty else "·已保存"))
+        if self.profile_status.property("state") != state:
+            self.profile_status.setProperty("state", state)
+            self.profile_status.style().unpolish(self.profile_status)
+            self.profile_status.style().polish(self.profile_status)
+        self.other_profile_status.setVisible(any(
+            name != self.profile_name and draft != self._saved_profiles.get(name) for name, draft in self.profiles.items()
+        ))
+
+    def has_unsaved_profiles(self) -> bool:
+        return (self.profiles | {self.profile_name: self.draft_profile()}) != self._saved_profiles
+
     def save_settings(self) -> bool:
-        self.profiles[self.profile_name] = self.collect_profile()
-        self.settings.update({
+        self.profiles[self.profile_name] = self.draft_profile()
+        updated = self.settings | {
             "profiles": self.profiles, "active_profile": self.profile_name,
             "game_folder": self.game_folder(), "target": self.target_tag() or self.settings.get("target", "zh-CN"),
             "ui_language": self.ui_language,
-        })
+        }
         try:
-            backend.save_settings(self.settings)
+            backend.save_settings(updated)
         except Exception as error:
             self._save_error = str(error)
-            self.saved_hint.setText(tr("保存设置失败。{error}", error=messages.localize(str(error), self.ui_language)))
             return False
+        self.settings = updated
+        self._saved_profiles = deepcopy(self.profiles)
         self._save_error = ""
-        self.saved_hint.setText(tr("已保存。未勾选记住密钥时，密钥只用于当前会话。"))
+        self.refresh_profile_status()
         return True
 
     def save_clicked(self) -> None:
@@ -1284,10 +1415,9 @@ class Window(QMainWindow):
     def switch_profile(self, name: str) -> None:
         if not name or name == self.profile_name:
             return
-        self.profiles[self.profile_name] = self.collect_profile()
+        self.profiles[self.profile_name] = self.draft_profile()
         self.profile_name = name
         self.load_profile()
-        self.save_settings()
         self.refresh()
 
     def profile_input(self, heading: str, initial: str = "") -> str:
@@ -1305,45 +1435,38 @@ class Window(QMainWindow):
 
     def new_profile(self) -> None:
         if name := self.profile_input(tr("新建配置方案")):
-            self.profiles[name] = {}
+            self.profiles[name] = normalize_profile({})
             self.set_profile_items()
             set_combo(self.profile_picker, name)
 
     def rename_profile(self) -> None:
         if name := self.profile_input(tr("重命名配置方案"), self.profile_name):
+            draft = self.draft_profile()
             self.profiles.pop(self.profile_name)
             self.profile_name = name
-            self.profiles[name] = self.collect_profile()
+            self.profiles[name] = draft
             self.set_profile_items()
-            self.save_settings()
+            self.refresh_profile_status()
             self.refresh()
 
     def delete_profile(self) -> None:
         name = self.profile_picker.currentText()
-        if not confirm(self, tr("删除配置方案"), tr("删除「{name}」及其中保存的设置？", name=name), tr("删除方案")):
+        if not confirm(self, tr("删除配置方案"), tr("移除「{name}」？保存后才会删除文件中的方案。", name=name), tr("删除方案")):
             return
         self.profiles.pop(self.profile_name)
         if not self.profiles:
-            self.profiles["默认"] = {}
+            self.profiles["默认"] = normalize_profile({})
         self.profile_name = next(iter(self.profiles))
         self.set_profile_items()
         self.load_profile()
-        self.save_settings()
         self.refresh()
 
     def apply_preset(self) -> None:
-        self.prompt.setPlainText(self.preset_text(self.preset.currentData(), self.ui_language))
-
-    def preset_text(self, preset: str, code: str, *, legacy: bool = False) -> str:
-        if code == "en":
-            prompt = messages.LEGACY_DEFAULT_PROMPT_EN if legacy else messages.DEFAULT_PROMPT_EN
-            return prompt + ENGLISH.get(PRESETS[preset], PRESETS[preset])
-        prompt = engine.LEGACY_DEFAULT_PROMPT if legacy else engine.DEFAULT_PROMPT
-        return prompt + PRESETS[preset]
+        self.prompt.setPlainText(preset_text(self.preset.currentData(), self.ui_language))
 
     def reset_prompt(self) -> None:
         if confirm(self, tr("恢复默认提示词"), tr("使用默认内容替换当前提示词？"), tr("恢复默认")):
-            self.prompt.setPlainText(self.preset_text("默认", self.ui_language))
+            self.prompt.setPlainText(preset_text("默认", self.ui_language))
 
     def default_review_prompt(self) -> str:
         return messages.DEFAULT_REVIEW_PROMPT_EN if self.ui_language == "en" else engine.DEFAULT_REVIEW_PROMPT
@@ -1353,7 +1476,6 @@ class Window(QMainWindow):
             self.review_prompt.setPlainText(self.default_review_prompt())
 
     def check_service(self, fields: ServiceFields, *, models: bool) -> None:
-        self.save_settings()
         target = self.target_tag() or "zh-CN"
         config = {
             **fields.values(), "timeout": self.timeout.value(), "retries": self.retries.value(),
@@ -1409,7 +1531,6 @@ class Window(QMainWindow):
         welcomed = list(self.settings.get("chatgpt_plan_welcomed") or ())
         if identity not in welcomed:
             self.settings["chatgpt_plan_welcomed"] = [*welcomed, identity]
-            self.save_settings()
             dialog = QMessageBox(self)
             dialog.setWindowTitle(tr("正在使用 ChatGPT 方案"))
             dialog.setIcon(QMessageBox.Icon.Information)
@@ -1444,7 +1565,6 @@ class Window(QMainWindow):
         model, accepted = QInputDialog.getItem(self, tr("选择模型"), tr("选择此配置使用的模型"), list(names), current, False)
         if accepted:
             fields.model.setText(names[model])
-            self.save_settings()
 
     def pick_model(self, fields: ServiceFields, names: list[str]) -> None:
         if not names:
@@ -1454,7 +1574,6 @@ class Window(QMainWindow):
         model, accepted = QInputDialog.getItem(self, tr("选择模型"), tr("选择此配置使用的模型"), names, current, False)
         if accepted:
             fields.model.setText(model)
-            self.save_settings()
 
     def connection_ok(self, sample: str) -> None:
         dialog = QMessageBox(QMessageBox.Icon.Information, tr("连接成功"), messages.localize(str(sample), self.ui_language), QMessageBox.StandardButton.Ok, self)
@@ -1529,7 +1648,6 @@ class Window(QMainWindow):
         self.project_folder = folder
         self.project_target = target
         self._recommend_review = False
-        self.save_settings()
         self.show_progress("已载入 {count:,} 条文本。", count=len(project.entries))
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -1581,7 +1699,6 @@ class Window(QMainWindow):
             config["resume_retranslation"] = True
         project = self.project
         self.change_page(0)
-        self.save_settings()
         self.progress_bar.setRange(0, 0)
         self.show_progress("准备翻译…")
         machine_first_pass = only_ids is None and mode == "quick" and not llm
@@ -1638,7 +1755,6 @@ class Window(QMainWindow):
         project = self.project
         config["ui_language"] = self.ui_language
         self._recommend_review = False
-        self.save_settings()
         self.progress_bar.setRange(0, 0)
         self.show_progress("准备复核…")
         self.start_job(
@@ -1919,7 +2035,7 @@ class Window(QMainWindow):
                 self.cancel_translation()
                 self.cancel_subscription_sign_in()
             return
-        if not self.save_settings() and not confirm(self, tr("保存设置失败"), tr("{error}\n\n关闭窗口会丢失未保存的设置。", error=messages.localize(self._save_error, self.ui_language)), tr("关闭窗口")):
+        if self.has_unsaved_profiles() and not confirm(self, tr("配置方案有未保存的修改"), tr("继续关闭会丢弃所有未保存的配置方案修改。"), tr("不保存并关闭")):
             event.ignore()
             self._close_after_job = False
             return

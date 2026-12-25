@@ -24,9 +24,28 @@ Context: {context}
 Glossary: {glossary}
 Entries: {text}"""
 
-DEFAULT_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure localization from {source_language} into {target_language}. Compare each source and current translation. Keep wording that is accurate, natural, and appropriate to the scene. When you can identify a concrete problem, provide a complete corrected entry and a short reason. Address multiple problems in the same revised entry and summarize the main changes.
+LEGACY_DEFAULT_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure localization from {source_language} into {target_language}. Compare each source and current translation. Keep wording that is accurate, natural, and appropriate to the scene. When you can identify a concrete problem, provide a complete corrected entry and a short reason. Address multiple problems in the same revised entry and summarize the main changes.
 Start with legal meaning and procedure. Distinguish parties' roles, charges from convictions, testimony from findings of fact, offering an exhibit from admitting it, excluding evidence from assigning it little weight, and procedural rulings from judgments on the merits. Preserve the burden and standard of proof, the strength of allegations, the distinction between firsthand and secondhand testimony, and each speaker's degree of denial, qualification, or uncertainty. Preserve ambiguity about legal institutions and referents when the source leaves them open.
 Check the scope of negation, conditions, exceptions, people, dates, quantities, sequence, exhibit numbers, citations, and consistent terminology. Preserve deliberate contradictions, slips, misused words, and wordplay. Ground each revision in the source and supplied context, and preserve what the player can know at this point in the case. Retain placeholders, formatting markers, and meaningful line breaks.
+
+Scene: {scene}
+Context: {context}
+Glossary: {glossary}
+Entries to review: {text}"""
+
+DEFAULT_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure localization from {source_language} into {target_language}. Compare each source and current translation and keep the current wording by default (keep). Suggest a correction (revise) only when you can point to a specific, material problem supported by the source or supplied context. Keep wording that already conveys the meaning and tone clearly, even if you could phrase it differently. If the evidence is insufficient, the jurisdiction is unclear, or the correction is uncertain, keep the current translation. Every entry in a batch can be keep.
+
+Check for three kinds of material issues:
+1. A change to legal meaning or procedure, such as confusing an accusation with a conviction, testimony with a finding, or offering an exhibit with admitting it, or changing the burden of proof, the standard of proof, or the certainty of an allegation.
+2. A change to case facts or clues, such as mistranslating negation, conditions, exceptions, names, references, dates, quantities, event order, or exhibit numbers. Preserve contradictions, slips, wordplay, deliberate ambiguity, and the information the player has at this point in the story.
+3. A problem that seriously impairs comprehension or use, such as omitted essential information, wording that is difficult to understand, inconsistent names that make one person or exhibit seem like several, or lost placeholders, control markers, or meaningful line breaks.
+
+When revision is warranted, change only what fixes the material problem. Preserve correct wording, tone, and formatting. Give the full corrected entry and briefly identify the specific error and its effect.
+
+Examples using Simplified Chinese:
+- keep: “I saw him leave.” is translated as 「我看见他离开了。」 That is already accurate. 「我看到他走了。」 is only an alternative phrasing.
+- revise: “The exhibit was offered, but not admitted.” is translated as 「证物已提交并获采纳。」 Change only what is needed: 「证物已提交，但未获采纳。」 The current version reverses the admission status.
+- keep: The source leaves the referent of “they” unclear, and the translation preserves that uncertainty. Keep it even if one character seems most likely.
 
 Scene: {scene}
 Context: {context}

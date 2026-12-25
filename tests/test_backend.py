@@ -366,6 +366,116 @@ class BackendTests(unittest.TestCase):
             reopened.translate({"only_ids": ["a"]}, True, cancel, lambda *_: None)
         self.assertEqual(self.project().unfinished_ids, {"b", "c"})
 
+    def test_partial_translation_saves_before_prioritized_targeted_retries(self):
+        project = self.project()
+        calls = []
+        updates = []
+
+        def context(scanned, entries, depth):
+            return [{"id": entry["id"], "before": [],
+                     "after": [{"source": "Case note " + entry["id"], "context": "Court"}]}
+                    for entry in entries]
+
+        def translate(batch, target, config, stop):
+            ids = [row["id"] for row in batch]
+            calls.append(ids)
+            self.assertTrue(config["accept_partial_results"])
+            self.assertEqual([window["id"] for window in config["batch_context"]], ids)
+            if ids == ["a", "b"]:
+                return SimpleNamespace(accepted={"a": "证物 {0}"}, rejected={"b": "格式不正确"},
+                                       drafts={"b": "反对"})
+            if ids == ["b"]:
+                reopened = self.project()
+                self.assertEqual(reopened.by_id["a"]["translation"], "证物 {0}")
+                self.assertEqual(reopened.unfinished_ids, {"b", "c"})
+                self.assertEqual(config["retry_drafts"], {"b": "反对"})
+                if len(calls) == 2:
+                    self.assertEqual(config["retry_feedback"], {"b": "格式不正确"})
+                    return SimpleNamespace(accepted={}, rejected={"b": "缺少返回条目"})
+                self.assertEqual(config["retry_feedback"], {"b": "缺少返回条目"})
+                return SimpleNamespace(accepted={"b": "异议"}, rejected={})
+            self.assertNotIn("retry_feedback", config)
+            return SimpleNamespace(accepted={"c": "证人"}, rejected={})
+
+        with (patch.object(backend.game, "batch_context", context, create=True),
+              patch.object(backend.engine, "translate", translate)):
+            result = project.translate({"mode": "context", "batch_size": 2}, False, Event(),
+                                       lambda done, *_: updates.append(done))
+        self.assertEqual(calls, [["a", "b"], ["b"], ["b"], ["c"]])
+        self.assertEqual(updates, [0, 1, 1, 2, 3])
+        self.assertIn("翻译完成，已保存 3/3", result)
+        self.assertFalse(self.project().unfinished_ids)
+
+    def test_cancel_after_partial_save_leaves_rejected_and_unsubmitted_rows_pending(self):
+        project = self.project()
+        cancel = Event()
+
+        def translate(batch, target, config, stop):
+            self.assertEqual([entry["id"] for entry in batch], ["a", "b"])
+            return SimpleNamespace(accepted={"a": "证物 {0}"}, rejected={"b": "格式不正确"})
+
+        with patch.object(backend.engine, "translate", translate):
+            summary = project.translate({"batch_size": 2}, False, cancel,
+                                        lambda done, *_: cancel.set() if done else None)
+        reopened = self.project()
+        self.assertIn("已暂停，已保存 1/3 条", summary)
+        self.assertEqual(reopened.by_id["a"]["translation"], "证物 {0}")
+        self.assertEqual(reopened.unfinished_ids, {"b", "c"})
+
+    def test_offline_chat_retries_only_row_with_invalid_placeholders(self):
+        project = self.project()
+        calls = []
+
+        def respond(rows, authorization):
+            ids = [row["id"] for row in rows]
+            calls.append(ids)
+            if ids == ["a", "b"]:
+                return 200, [{"id": "a", "translation": "证物"}, {"id": "b", "translation": "异议"}]
+            if ids == ["a"]:
+                self.assertIn("占位符", rows[0]["retry_feedback"])
+                self.assertIn("{0}", rows[0]["retry_feedback"])
+                self.assertEqual(self.project().by_id["b"]["translation"], "异议")
+                return 200, [{"id": "a", "translation": "证物 {0}"}]
+            return 200, [{"id": "c", "translation": "证人"}]
+
+        with http_provider(respond) as config:
+            summary = project.translate(dict(config, batch_size=2), False, Event(), lambda *_: None)
+        self.assertEqual(calls, [["a", "b"], ["a"], ["c"]])
+        self.assertIn("翻译完成，已保存 3/3 条", summary)
+        self.assertFalse(self.project().unfinished_ids)
+
+    def test_long_segment_review_is_sent_whole_then_retries_only_rejected_row(self):
+        self.entries[:] = [
+            {"id": str(index), "key": f"ui.{index}", "source": "Witness testimony " + "w" * 80 + str(index),
+             "context": "Court", "placeholders": []}
+            for index in range(101)
+        ]
+        project = self.project()
+        project._commit([(entry["id"], "机器译文 " + entry["id"], False) for entry in self.entries])
+        calls = []
+        first_group = [entry["id"] for entry in self.entries]
+
+        def review(batch, target, config, stop):
+            ids = [entry["id"] for entry in batch]
+            calls.append(ids)
+            self.assertTrue(config["accept_partial_results"])
+            if len(calls) == 1:
+                self.assertEqual(ids, first_group)
+                accepted = {key: {"translation": "", "reason": ""} for key in ids[:-1]}
+                return SimpleNamespace(accepted=accepted, rejected={"100": "模型未返回复核结果"})
+            self.assertEqual(ids, ["100"])
+            self.assertEqual(self.project().review_remaining, 1)
+            self.assertEqual(config["retry_feedback"], {"100": "模型未返回复核结果"})
+            return SimpleNamespace(accepted={}, rejected={"100": "模型未返回复核结果"})
+
+        with (patch.object(backend.engine, "validate_review_config"),
+              patch.object(backend.engine, "review", review)):
+            summary = project.review({"review_scope": "segment", "review_context_depth": 0},
+                                     Event(), lambda *_: None)
+        self.assertEqual(calls, [first_group, ["100"], ["100"]])
+        self.assertIn("已复核 100/101 条。模型未返回复核结果", summary)
+        self.assertEqual(self.project().review_remaining, 1)
+
     def test_subscription_quota_stops_dispatching_new_batches(self):
         project = self.project()
         called = []
