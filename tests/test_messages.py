@@ -65,8 +65,17 @@ class MessagesTests(unittest.TestCase):
     def test_review_progress_and_error_localization(self):
         self.assertEqual(messages.localize("复核部分未完成，已复核 4/6 条。Ollama 未完成本批次复核。", "en"),
                          "Review incomplete. Reviewed 4/6 entries. Ollama did not finish reviewing the batch.")
+        self.assertEqual(messages.localize("已暂停，已复核 2/5 条。Ollama 未完成本批次复核。", "en"),
+                         "Review paused. Reviewed 2/5 entries. Ollama did not finish reviewing the batch.")
         self.assertEqual(messages.localize("已复核 4 条，失败 2 条。第 2 项的复核 ID 与原文不一致。", "en"),
                          "Reviewed: 4 · Failed: 2. The review ID for entry 2 does not match the source.")
+
+    def test_top_p_and_extra_english_messages(self):
+        self.assertEqual(messages.localize("Top P必须为数字。", "en"), "Top P must be a number.")
+        self.assertEqual(messages.localize("Top P必须在 0 至 1 之间。", "en"),
+                         "Top P must be between 0 and 1.")
+        self.assertEqual(messages.localize("无法打开译文库：database is locked", "en"),
+                         "Could not open the translation memory: database is locked")
 
 
 if __name__ == "__main__":

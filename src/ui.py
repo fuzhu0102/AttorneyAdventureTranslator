@@ -76,64 +76,99 @@ BUILTIN_PRESETS = {preset_text(name, code, legacy=legacy): name
                    for name in PRESETS for code in ("zh-CN", "en") for legacy in (False, True)}
 
 
-def profile_text(text: str) -> str:
+def profile_text(text: object, default: str = "") -> str:
+    if not isinstance(text, str):
+        return default
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n").replace("\u00a0", " ")
 
 
 def normalize_service(provider: str, source: dict) -> dict:
-    options = {key: str(source.get(key) or "").strip() for key in ("api_key", "region", "base_url", "model")}
-    options["remember"] = bool(source.get("remember"))
-    params = deepcopy(source.get("llm_params") or {})
-    extra = deepcopy(source.get("llm_extra") or {})
+    options = {}
+    for key in ("api_key", "region", "base_url", "model"):
+        value = source.get(key)
+        options[key] = value.strip() if isinstance(value, str) else ""
+    options["remember"] = source.get("remember") is True
+    stored_params, stored_extra = source.get("llm_params"), source.get("llm_extra")
+    params = deepcopy(stored_params) if isinstance(stored_params, dict) else {}
+    extra = deepcopy(stored_extra) if isinstance(stored_extra, dict) else {}
     if provider == SUBSCRIPTION:
         options.update(api_key="", remember=False, region="", base_url="")
         params = {key: params[key] for key in ("reasoning_effort", "thinking") if key in params}
         extra = {}
-    elif provider in engine.LLM_PROVIDERS and "llm_params" not in source and "temperature" in source:
-        legacy = engine.model_request_options(provider, options["model"], {"temperature": source["temperature"]})
-        if "temperature" in legacy:
-            params["temperature"] = legacy["temperature"]
-        if "thinking" in legacy:
-            params["thinking"] = "off"
+    else:
+        protected = source.get("protected_key")
+        if source.get("key_decrypt_failed") is True and protected is not None and protected != "":
+            options.update(key_decrypt_failed=True, protected_key=deepcopy(protected))
+        if provider in engine.LLM_PROVIDERS and "llm_params" not in source and "temperature" in source:
+            try:
+                legacy = engine.model_request_options(provider, options["model"], {"temperature": source["temperature"]})
+            except (engine.TranslationError, TypeError, ValueError):
+                legacy = {}
+            if "temperature" in legacy:
+                params["temperature"] = legacy["temperature"]
+            if "thinking" in legacy:
+                params["thinking"] = "off"
     return options | {"llm_params": params, "llm_extra": extra}
 
 
-def normalize_service_slot(source: dict, providers: list[str]) -> dict:
+def normalize_service_slot(source: object, providers: list[str]) -> dict:
+    if not isinstance(source, dict):
+        source = {}
     provider = source.get("provider")
-    if provider not in providers:
-        provider = providers[0]
+    if provider in providers:
+        active_options = normalize_service(provider, source)
+    else:
+        provider, active_options = providers[0], deepcopy(SERVICE_OPTIONS)
     inactive = {}
-    for name, options in (source.get("provider_options") or {}).items():
-        if name in providers and name != provider:
+    saved_options = source.get("provider_options")
+    if isinstance(saved_options, dict):
+        for name, options in saved_options.items():
+            if name not in providers or not isinstance(options, dict):
+                continue
             normalized = normalize_service(name, options)
-            if normalized != SERVICE_OPTIONS:
+            if name == provider and source.get("provider") not in providers:
+                active_options = normalized
+            elif name != provider and normalized != SERVICE_OPTIONS:
                 inactive[name] = normalized
-    return {"provider": provider, **normalize_service(provider, source), "provider_options": inactive}
+    return {"provider": provider, **active_options, "provider_options": inactive}
 
 
-def normalize_profile(source: dict) -> dict:
+def normalize_profile(source: object) -> dict:
+    if not isinstance(source, dict):
+        source = {}
     normalized = dict(source)
+    for key in ("temperature", "review_batch_size", "key_decrypt_failed", "protected_key"):
+        normalized.pop(key, None)
     normalized.update(normalize_service_slot(source, engine.PROVIDERS))
-    normalized.pop("temperature", None)
-    normalized["secondary"] = normalize_service_slot(source.get("secondary") or {}, engine.LLM_PROVIDERS)
+    normalized["secondary"] = normalize_service_slot(source.get("secondary"), engine.LLM_PROVIDERS)
     mode = source.get("mode")
     if mode == "review":
         mode = "context" if normalized["provider"] in engine.LLM_PROVIDERS else "quick"
     normalized["mode"] = mode if mode in ("quick", "context", "hybrid") else "quick"
-    normalized["parallel"] = bool(source.get("parallel"))
+    normalized["parallel"] = source.get("parallel") is True
     scope = source.get("review_scope")
     normalized["review_scope"] = scope if scope in ("single", "segment") else "single"
     for name, (low, high, default) in PROFILE_NUMBERS.items():
-        normalized[name] = min(high, max(low, int(source.get(name, default))))
-    prompt = profile_text(str(source.get("prompt", engine.DEFAULT_PROMPT)))
+        normalized[name] = bounded_int(source, name, default, low, high)
+    prompt = profile_text(source.get("prompt"), engine.DEFAULT_PROMPT)
     builtin = BUILTIN_PRESETS.get(prompt)
     normalized["prompt"] = preset_text(builtin, "zh-CN") if builtin else prompt
-    review_prompt = profile_text(str(source.get("review_prompt", engine.DEFAULT_REVIEW_PROMPT)))
+    review_prompt = profile_text(source.get("review_prompt"), engine.DEFAULT_REVIEW_PROMPT)
     review_defaults = (engine.LEGACY_DEFAULT_REVIEW_PROMPT, messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN,
                        messages.DEFAULT_REVIEW_PROMPT_EN)
     normalized["review_prompt"] = engine.DEFAULT_REVIEW_PROMPT if review_prompt in review_defaults else review_prompt
-    normalized["glossary"] = profile_text(str(source.get("glossary") or ""))
+    normalized["glossary"] = profile_text(source.get("glossary"))
     return normalized
+
+
+def commit_profile_credentials(profile: dict) -> dict:
+    committed = deepcopy(profile)
+    for slot in (committed, committed["secondary"]):
+        for options in (slot, *slot["provider_options"].values()):
+            if options["api_key"] or not options["remember"]:
+                options.pop("protected_key", None)
+                options.pop("key_decrypt_failed", None)
+    return normalize_profile(committed)
 
 
 STYLE = """
@@ -167,6 +202,7 @@ QLabel#Status[level="error"] { background: #fbe8e5; color: #91352d; }
 QLabel#Status[level="busy"] { background: #e6edfe; color: #264595; }
 QLabel#ProfileStatus { color: #186448; font-size: 12px; font-weight: 700; }
 QLabel#ProfileStatus[state="dirty"] { color: #ad2c35; }
+QLabel#CredentialStatus { color: #845310; }
 QPushButton {
     color: #243655; background: #fff; border: 1px solid #bdc9dd;
     border-radius: 7px; padding: 7px 13px; min-height: 20px;
@@ -237,6 +273,14 @@ def row(*items, spacing: int = 8) -> QHBoxLayout:
     return layout
 
 
+def tooltip_html(value: object) -> str:
+    """Render plain text literally inside a Qt rich-text tooltip."""
+    text = str(value)
+    if not text:
+        return ""
+    return f'<span style="white-space: pre-wrap;">{escape(text)}</span>'
+
+
 def with_help(control: QWidget, topic: str) -> QWidget:
     """Keep contextual help next to its control and in the keyboard tab order."""
     description = help_text(topic)
@@ -296,6 +340,14 @@ def set_combo(combo: QComboBox, value: str) -> None:
         index = combo.findText(value)
     if index >= 0:
         combo.setCurrentIndex(index)
+
+
+def bounded_int(source: dict, key: str, default: int, low: int, high: int) -> int:
+    """Return a stored integer only when its type and range are safe."""
+    value = source.get(key, default)
+    if type(value) is not int or not low <= value <= high:
+        return default
+    return value
 
 
 def offer_error(parent: QWidget, title: str, error: object) -> None:
@@ -359,8 +411,8 @@ class MemoryTable(QAbstractTableModel):
             return None
         entry = self.entries[index.row()]
         status = tr("已锁定") if entry.get("locked") else tr("已翻译") if entry.get("translation") else tr("未翻译")
-        value = (status, entry.get("source", ""), entry.get("translation", ""))[index.column()]
-        return str(value or "")
+        text = str((status, entry.get("source", ""), entry.get("translation", ""))[index.column()] or "")
+        return tooltip_html(text) if role == Qt.ItemDataRole.ToolTipRole else text
 
 
 class MemoryFilter(QSortFilterProxyModel):
@@ -448,8 +500,10 @@ class ReviewTable(QAbstractTableModel):
         suggestion = self.suggestions[index.row()]
         key = self.COLUMNS[index.column()][1]
         if key == "stale":
-            return tr("已失效" if suggestion.get("stale") else "待确认")
-        return str(suggestion.get(key) or "")
+            text = tr("已失效" if suggestion.get("stale") else "待确认")
+        else:
+            text = str(suggestion.get(key) or "")
+        return tooltip_html(text) if role == Qt.ItemDataRole.ToolTipRole else text
 
 
 class ReviewSuggestions(QDialog):
@@ -600,6 +654,7 @@ class ServiceFields(QWidget):
         self.test = button(tr("测试连接"), lambda: self.owner.check_service(self, models=False))
         self.llm_params = {}
         self.llm_extra = {}
+        self._unreadable_key = None
         self.subscription_state = "signed_out"
         self.parameters = button(tr("模型参数…"), self.edit_parameters)
         form_row(self.form, "服务", self.provider)
@@ -613,6 +668,8 @@ class ServiceFields(QWidget):
         remember_layout.setContentsMargins(0, 0, 0, 0)
         self.remember_row.setLayout(remember_layout)
         self.form.addRow("", self.remember_row)
+        self.credential_status = label("", "CredentialStatus", wrap=True)
+        self.form.addRow("", self.credential_status)
         form_row(self.form, "Azure 区域", self.region)
         form_row(self.form, "服务地址", self.base_url)
         self.subscription_row = QWidget()
@@ -645,7 +702,7 @@ class ServiceFields(QWidget):
         self.refresh()
 
     def provider_changed(self) -> None:
-        previous = self.values()
+        previous = self.draft_options()
         previous_provider = previous.pop("provider")
         if previous != SERVICE_OPTIONS:
             self._provider_options[previous_provider] = previous
@@ -656,7 +713,17 @@ class ServiceFields(QWidget):
 
     def field_edited(self) -> None:
         if not self._loading:
+            self.refresh_credential_status()
             self.edited.emit()
+
+    @property
+    def key_decrypt_failed(self) -> bool:
+        return self._unreadable_key is not None and self.remember.isChecked() and not self.key.text().strip()
+
+    def refresh_credential_status(self) -> None:
+        warning = messages.localize("Windows 无法处理已保存的凭证。请重新输入。", self.owner.ui_language)
+        self.credential_status.setText(warning if self.key_decrypt_failed else "")
+        self.form.setRowVisible(self.credential_status, self.key_decrypt_failed)
 
     def toggle_key(self) -> None:
         show = self.key.echoMode() == QLineEdit.EchoMode.Password
@@ -677,6 +744,7 @@ class ServiceFields(QWidget):
         self.model.setPlaceholderText(tr("请获取模型并选择一个可用模型。") if subscription else tr("键入模型名，或从列表选择"))
         self.key.setPlaceholderText(tr("可留空") if provider in ("Ollama", "Custom") else tr("粘贴服务提供的密钥"))
         self.base_url.setPlaceholderText(tr("默认 http://127.0.0.1:11434/v1") if provider == "Ollama" else tr("例如 https://…/v1"))
+        self.refresh_credential_status()
         if subscription:
             self.refresh_subscription()
         else:
@@ -736,6 +804,7 @@ class ServiceFields(QWidget):
 
     def display_options(self, options: dict) -> None:
         self._loading = True
+        self._unreadable_key = deepcopy(options.get("protected_key"))
         self.key.setText(options["api_key"])
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.show_key.setText(tr("显示"))
@@ -760,8 +829,19 @@ class ServiceFields(QWidget):
                           llm_params={key: self.llm_params[key] for key in ("reasoning_effort", "thinking") if key in self.llm_params})
         return values
 
+    def draft_options(self) -> dict:
+        values = self.values()
+        if self._unreadable_key is not None:
+            values.update(key_decrypt_failed=True, protected_key=deepcopy(self._unreadable_key))
+        return values
+
     def profile_values(self) -> dict:
-        return {**self.values(), "provider_options": deepcopy(self._provider_options)}
+        return {**self.draft_options(), "provider_options": deepcopy(self._provider_options)}
+
+    def mark_saved(self, values: dict) -> None:
+        self._unreadable_key = deepcopy(values.get("protected_key"))
+        self._provider_options = deepcopy(values["provider_options"])
+        self.refresh_credential_status()
 
     def edit_parameters(self) -> None:
         dialog = ModelParameters(self, self.provider.currentData(), self.model.text(),
@@ -860,16 +940,18 @@ class Window(QMainWindow):
         self.setMinimumSize(790, 510)
         available = self.screen().availableGeometry()
         self.resize(min(1160, available.width() - 24), min(810, available.height() - 44))
-        self.settings = backend.load_settings() or {}
+        loaded_settings = backend.load_settings()
+        self.settings = loaded_settings if isinstance(loaded_settings, dict) else {}
         self.ui_language = "en" if self.settings.get("ui_language") == "en" else "zh-CN"
         set_language(QApplication.instance(), self.ui_language)
-        loaded_profiles = self.settings.get("profiles") or {"默认": {}}
+        loaded_profiles = self.settings.get("profiles")
+        if not isinstance(loaded_profiles, dict) or not loaded_profiles:
+            loaded_profiles = {"默认": {}}
         self.profiles = {name: normalize_profile(profile) for name, profile in loaded_profiles.items()}
         self._saved_profiles = deepcopy(self.profiles)
         self._loading_profile = False
-        self.profile_name = self.settings.get("active_profile", "默认")
-        if self.profile_name not in self.profiles:
-            self.profile_name = next(iter(self.profiles))
+        active_profile = self.settings.get("active_profile")
+        self.profile_name = active_profile if isinstance(active_profile, str) and active_profile in self.profiles else next(iter(self.profiles))
         self.project = None
         self.project_folder = ""
         self.project_target = ""
@@ -877,6 +959,8 @@ class Window(QMainWindow):
         self._job_name = ""
         self._on_success: Callable | None = None
         self._close_after_job = False
+        self._confirming_close = False
+        self._deferred_job_result: Callable | None = None
         self._visible_entries = None
         self._save_error = ""
         self._progress_state = ("等待扫描游戏。", False, {})
@@ -1072,9 +1156,9 @@ class Window(QMainWindow):
         layout.addWidget(self.progress_bar)
         layout.addLayout(row(self.progress_message, self.eta_display))
         self.translate_button = button(tr("开始翻译"), self.translate, primary=True)
-        self.resume_button = button(tr("继续上次重译"), self.resume_translation)
+        self.resume_button = button(tr("继续上次翻译"), self.resume_translation)
         self.cancel_button = button(tr("暂停翻译"), self.cancel_translation)
-        self.resume_control = with_help(self.resume_button, "继续上次重译")
+        self.resume_control = with_help(self.resume_button, "继续上次翻译")
         layout.addLayout(row(with_help(self.translate_button, "开始翻译"), self.resume_control, self.cancel_button, 1))
         self.review_button = button(tr("开始复核"), self.review)
         self.review_suggestions_button = button(tr("查看复核建议…"), self.show_review_suggestions)
@@ -1339,7 +1423,7 @@ class Window(QMainWindow):
 
     def refresh_review_scope(self) -> None:
         if self.review_scope.currentData() == "segment":
-            text = "每次请求复核同一段落或界面中的多条译文，并附上指定范围内的前后原文。"
+            text = "每次请求复核一个完整段落中的可复核译文，并附上指定范围内的前后原文。"
         else:
             text = "每次请求复核一条译文，并附上指定范围内的前后原文。"
         self.review_scope_help.setText(tr(text))
@@ -1365,8 +1449,11 @@ class Window(QMainWindow):
         }
 
     def draft_profile(self) -> dict:
+        base = dict(self.profiles[self.profile_name])
+        base.pop("protected_key", None)
+        base.pop("key_decrypt_failed", None)
         return normalize_profile({
-            **self.profiles[self.profile_name], **self.collect_profile(), **self.primary_fields.profile_values(),
+            **base, **self.collect_profile(), **self.primary_fields.profile_values(),
             "secondary": self.secondary_fields.profile_values(),
         })
 
@@ -1391,8 +1478,9 @@ class Window(QMainWindow):
 
     def save_settings(self) -> bool:
         self.profiles[self.profile_name] = self.draft_profile()
+        committed = {name: commit_profile_credentials(draft) for name, draft in self.profiles.items()}
         updated = self.settings | {
-            "profiles": self.profiles, "active_profile": self.profile_name,
+            "profiles": committed, "active_profile": self.profile_name,
             "game_folder": self.game_folder(), "target": self.target_tag() or self.settings.get("target", "zh-CN"),
             "ui_language": self.ui_language,
         }
@@ -1402,7 +1490,11 @@ class Window(QMainWindow):
             self._save_error = str(error)
             return False
         self.settings = updated
-        self._saved_profiles = deepcopy(self.profiles)
+        self.profiles = committed
+        self._saved_profiles = deepcopy(committed)
+        profile = committed[self.profile_name]
+        self.primary_fields.mark_saved(profile)
+        self.secondary_fields.mark_saved(profile["secondary"])
         self._save_error = ""
         self.refresh_profile_status()
         return True
@@ -1486,9 +1578,9 @@ class Window(QMainWindow):
                 self.start_job("获取模型", lambda job: engine.subscription_models(config, job.cancel),
                                lambda entries: self.pick_subscription_model(fields, entries))
             else:
-                self.start_job("获取模型", lambda job: engine.list_models(config), lambda names: self.pick_model(fields, names))
+                self.start_job("获取模型", lambda job: engine.list_models(config, job.cancel), lambda names: self.pick_model(fields, names))
         else:
-            self.start_job("测试连接", lambda job: engine.test_connection(config), self.connection_ok)
+            self.start_job("测试连接", lambda job: engine.test_connection(config, job.cancel), self.connection_ok)
 
     def open_chatgpt_usage(self) -> None:
         if not QDesktopServices.openUrl(QUrl(USAGE_URL)):
@@ -1868,6 +1960,7 @@ class Window(QMainWindow):
     def start_job(self, name: str, action: Callable, done: Callable, *, report_error: bool = True) -> None:
         if self._worker is not None:
             return
+        self._close_after_job = False
         self._job_name = name
         self._on_success = done
         self._report_error = report_error
@@ -1936,15 +2029,25 @@ class Window(QMainWindow):
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
         self.refresh(reload_memory=True)
-        if self._close_after_job:
-            self.close()
-            return
+        if self._close_after_job or self._confirming_close:
+            self._deferred_job_result = lambda: self.report_job_result(name, done, report_error, result, error, cancelled)
+            if self._close_after_job:
+                self.close()
+        else:
+            self.report_job_result(name, done, report_error, result, error, cancelled)
+
+    def report_job_result(self, name, done, report_error, result, error, cancelled) -> None:
         if error is not None:
             if cancelled:
                 if name == "登录 ChatGPT":
                     text = "已取消 ChatGPT 登录。"
+                elif name == "复核译文":
+                    text = "已暂停。点击继续复核可处理剩余译文。"
+                elif name == "翻译文本":
+                    text = "已暂停。再次开始翻译即可继续处理剩余文本。"
                 else:
-                    text = "已暂停。点击继续复核可处理剩余译文。" if name == "复核译文" else "已暂停。再次开始翻译即可继续处理剩余文本。"
+                    self.show_progress("{name}已取消。", name=tr(name))
+                    return
                 self.show_progress(text)
             elif report_error:
                 self.show_progress("{name}失败。", name=tr(name))
@@ -1963,7 +2066,7 @@ class Window(QMainWindow):
             chars = sum(len(str(entry.get("source") or "")) for entry in remaining)
             version = str(project.version) if project is not None else "—"
             self.version.setText(version)
-            self.version.setToolTip(version)
+            self.version.setToolTip(tooltip_html(version))
             self.source_count.setText(f"{len(entries):,}" if project is not None else "—")
             self.translated_count.setText(f"{translated:,}" if project is not None else "—")
             self._translated = translated
@@ -1987,9 +2090,9 @@ class Window(QMainWindow):
         self.scan_button.setEnabled(not busy and bool(self.game_folder()) and bool(self.target_tag()))
         self.translate_button.setEnabled(not busy and matches and self._pending > 0)
         if not busy:
-            remaining_force = len(project.unfinished_ids) if matches else 0
-            self.resume_control.setVisible(remaining_force > 0)
-            self.resume_button.setToolTip(tr("上次强制重译还有 {count:,} 条待处理。", count=remaining_force))
+            unfinished = len(project.unfinished_ids) if matches else 0
+            self.resume_control.setVisible(unfinished > 0)
+            self.resume_button.setToolTip(tr("上次翻译还有 {count:,} 条待处理。", count=unfinished))
             review_remaining = project.review_remaining if matches else 0
             review_ready = sum(bool(entry.get("translation")) and not entry.get("locked") for entry in entries)
             self.review_button.setText(tr("继续复核" if review_remaining else "开始复核"))
@@ -2029,17 +2132,39 @@ class Window(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if self._worker is not None:
-            event.ignore()
-            if not self._close_after_job and confirm(self, tr("任务正在运行"), tr("当前任务结束后关闭窗口？"), tr("结束后关闭")):
+            if self._close_after_job or self._confirming_close:
+                event.ignore()
+                return
+            self._confirming_close = True
+            try:
+                close_when_done = confirm(self, tr("任务正在运行"), tr("当前任务结束后关闭窗口？"), tr("结束后关闭"))
+            finally:
+                self._confirming_close = False
+            if not close_when_done:
+                event.ignore()
+                self.report_deferred_job_result()
+                return
+            if self._worker is not None:
+                event.ignore()
                 self._close_after_job = True
-                self.cancel_translation()
-                self.cancel_subscription_sign_in()
-            return
+                if self._job_name in WORK_JOBS:
+                    self.cancel_translation()
+                elif self._job_name in ("登录 ChatGPT", "获取模型", "测试连接"):
+                    self._worker.cancel.set()
+                return
         if self.has_unsaved_profiles() and not confirm(self, tr("配置方案有未保存的修改"), tr("继续关闭会丢弃所有未保存的配置方案修改。"), tr("不保存并关闭")):
             event.ignore()
             self._close_after_job = False
+            self.report_deferred_job_result()
             return
+        self._deferred_job_result = None
         event.accept()
+
+    def report_deferred_job_result(self) -> None:
+        report = self._deferred_job_result
+        self._deferred_job_result = None
+        if report is not None:
+            report()
 
 
 def self_test(app: QApplication) -> int:

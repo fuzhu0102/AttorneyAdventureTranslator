@@ -61,6 +61,11 @@ _ORIGINAL_ATTRIBUTE = re.compile(rb"(<html\b[^>]*?\blang\s*=\s*)([\x22\x27])[^\x
 _JSX_IMPORT = re.compile(r"^\./react-vendor-[\w-]+\.js$")
 _FONT_DECLARATION = re.compile(r"(?P<name>\bfont-family|--font-(?:display|serif|sans|mono))\s*:\s*(?P<family>[^;{}]+)")
 _GENERIC_FONTS = frozenset({"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace"})
+_HTML_FONT_BLOCKS = re.compile(
+    r"(?P<script><script\b[^>]*>.*?</script\s*>)"
+    r"|(?P<open><style\b[^>]*>)(?P<css>.*?)(?P<close></style\s*>)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 @lru_cache(maxsize=1)
 def _language() -> Language:
@@ -360,7 +365,7 @@ def _record(dest: dict, source: str, context: str, key: str, expanded: tuple[str
     candidate = _Candidate(source, context, key, expanded, priority, mode, group, position)
     pair = source, expanded
     if group is not None and groups is not None:
-        groups[group][position, pair] = candidate
+        groups.setdefault(group, {})[position, pair] = candidate
     previous = dest.get(pair)
     if previous is None:
         dest[pair] = candidate
@@ -569,7 +574,8 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict) -> list
 
 
 def _case_candidates(node: object, path: str, dest: dict, groups: dict, route: str = "",
-                     order: Iterator[int] | None = None, sequence_group: tuple | None = None) -> None:
+                     order: Iterator[int] | None = None, sequence_group: tuple | None = None,
+                     collect_strings: bool = False) -> None:
     if order is None:
         order = count()
     if isinstance(node, dict):
@@ -580,12 +586,24 @@ def _case_candidates(node: object, path: str, dest: dict, groups: dict, route: s
                         groups=groups, group=sequence_group or (path, "case", route),
                         position=(next(order), 0))
             elif isinstance(value, (dict, list)):
-                group = (path, "case sequence", target) if key in _ORDERED_TEXT_FIELDS else None
-                _case_candidates(value, path, dest, groups, target, order, group)
+                if key in _ORDERED_TEXT_FIELDS:
+                    group = (path, "case sequence", target)
+                elif key in _DATA_KEYS:
+                    group = sequence_group
+                else:
+                    group = None
+                _case_candidates(value, path, dest, groups, target, order, group,
+                                 isinstance(value, list) and key in _DATA_KEYS)
     elif isinstance(node, list):
         for index, value in enumerate(node):
             identity = value.get("id", index) if isinstance(value, dict) else index
-            _case_candidates(value, path, dest, groups, f"{route}/{identity}", order, sequence_group)
+            child_route = f"{route}/{identity}"
+            if collect_strings and isinstance(value, str):
+                _record(dest, value, f"{path} • {child_route.lstrip('/')}", f"case/{path}{child_route}", (), 2,
+                        groups=groups, group=sequence_group or (path, "case", route),
+                        position=(next(order), 0))
+            else:
+                _case_candidates(value, path, dest, groups, child_route, order, sequence_group, collect_strings)
 
 
 @dataclass(slots=True)
@@ -665,6 +683,8 @@ def scan(folder: str) -> Scan:
             metadata = json.loads(archive.read(file, "package.json"))
             if metadata.get("name") != "attorney-adventure" or _HTML not in archive.files:
                 raise ValueError("所选目录中的游戏包不是受支持的 Attorney Adventure。")
+            if _FACADE in archive.files:
+                raise ValueError("此游戏包已包含翻译。请先还原游戏原文件。")
             version = str(metadata["version"])
             for name in sorted(archive.files):
                 if name.startswith(f"{_ASSETS}/") and name.endswith(".js") and not _VENDOR.match(name.rsplit("/", 1)[-1]):
@@ -678,8 +698,6 @@ def scan(folder: str) -> Scan:
             raise ValueError("当前游戏版本的界面结构与翻译工具不兼容。")
         if len({record[2] for matches in imports.values() for record in matches}) != 1:
             raise ValueError("游戏包使用了多个不兼容的界面运行库。")
-        if _FACADE in archive.files:
-            raise ValueError("此游戏包已包含翻译。请先还原游戏原文件。")
         ordered = sorted(candidates.values(), key=lambda item: (-item.priority, item.context, item.source))
         entries = [candidate.entry() for candidate in ordered]
         selected = {entry["id"]: candidate for entry, candidate in zip(entries, ordered)}
@@ -742,15 +760,20 @@ function template(value, mode) {
   for (const [pivot, rules] of middle) {
     if (value.includes(pivot)) sets.push(rules);
   }
+  let best = null;
   for (const rules of sets) {
     if (!rules) continue;
     for (const rule of rules) {
+      if (best !== null && rule[3] >= best.rank) break;
       if (!(rule[2] & mode)) continue;
       const result = match(value, rule);
-      if (result !== undefined) return result;
+      if (result !== undefined) {
+        best = {rank: rule[3], result};
+        break;
+      }
     }
   }
-  return value;
+  return best === null ? value : best.result;
 }
 
 function localize(value) {
@@ -865,6 +888,7 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]]) ->
         if replacement:
             whole.setdefault(original, replacement)
     patterns.sort(key=lambda rule: -sum(len(fragment) for fragment in rule[0]))
+    patterns = [(*rule, rank) for rank, rule in enumerate(patterns)]
     renderer = (
         f'import {{j as originalRuntime}} from {json.dumps(import_path)};\n'
         f'export * from {json.dumps(import_path)};\n'
@@ -893,7 +917,7 @@ def _fallback_fonts(locale: str) -> str:
     return fallbacks.get(base, "")
 
 
-def _add_fonts(stylesheet: str, fonts: str) -> str:
+def _add_fonts(stylesheet: str, fonts: str, *, html: bool = False) -> str:
     def augment(match: re.Match) -> str:
         families = match["family"]
         parts = families.split(",")
@@ -906,6 +930,13 @@ def _add_fonts(stylesheet: str, fonts: str) -> str:
                 return match[0][:name_end] + ",".join(parts).lstrip() if position == 0 else match[0][:name_end] + ",".join(parts)
         return match[0]
 
+    if html:
+        def augment_html(match: re.Match) -> str:
+            if match.group("script") is not None:
+                return match.group("script")
+            return match.group("open") + _add_fonts(match.group("css"), fonts, html=False) + match.group("close")
+
+        return _HTML_FONT_BLOCKS.sub(augment_html, stylesheet)
     return _FONT_DECLARATION.sub(augment, stylesheet)
 
 
@@ -963,11 +994,11 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str)
             if count != 1:
                 raise ValueError("找不到用于设置游戏界面语言的 HTML 标记。")
             if fonts:
-                html = _add_fonts(html.decode("utf-8"), fonts).encode("utf-8")
+                html = _add_fonts(html.decode("utf-8"), fonts, html=True).encode("utf-8")
                 for name in archive.files:
                     if name.startswith(f"{_ASSETS}/") and name.endswith(".css"):
                         original = archive.read(file, name)
-                        styled = _add_fonts(original.decode("utf-8"), fonts).encode("utf-8")
+                        styled = _add_fonts(original.decode("utf-8"), fonts, html=False).encode("utf-8")
                         if styled != original:
                             replacements[name] = styled
             replacements[_HTML] = html

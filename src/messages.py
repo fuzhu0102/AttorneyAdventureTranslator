@@ -192,6 +192,7 @@ _EXACT = {
     "超时秒数": "Timeout in seconds",
     "重试次数": "The retry count",
     "温度": "Temperature",
+    "Top P": "Top P",
     "重试次数必须为整数。": "The retry count must be a whole number.",
     "请求中的文本或设置格式无效。": "Text or settings in the request are incorrectly formatted.",
     "占位符定义格式无效。": "The placeholder definitions are incorrectly formatted.",
@@ -257,10 +258,12 @@ _COMPOSITE = tuple((re.compile(pattern, re.DOTALL), template, nested) for patter
     (r"(.+。)请求编号：(req_[A-Fa-f0-9-]{8,64})", "{0} Request ID: {1}", (0,)),
     (r"无法迁移旧版程序数据：(.+)", "Could not migrate data from the previous version.{0}", (0,)),
     (r"无法读取程序配置：(.+)", "Could not read the application configuration.{0}", (0,)),
+    (r"无法打开译文库：(.+)", "Could not open the translation memory:{0}", (0,)),
     (r"已保存 (\d+) 条，失败 (\d+) 条。(.*)", "Saved: {0} · Failed: {1}.{2}", (2,)),
     (r"(已暂停|部分未完成|翻译完成)，已保存 (\d+)/(\d+) 条。(.*)", "{0}. Saved {1}/{2} entries.{3}", (0, 3)),
     (r"已复核 (\d+) 条，失败 (\d+) 条。(.*)", "Reviewed: {0} · Failed: {1}.{2}", (2,)),
-    (r"(已暂停|复核部分未完成|复核完成)，已复核 (\d+)/(\d+) 条。(.*)", "{0}. Reviewed {1}/{2} entries.{3}", (0, 3)),
+    (r"已暂停，已复核 (\d+)/(\d+) 条。(.*)", "Review paused. Reviewed {0}/{1} entries.{2}", (2,)),
+    (r"(复核部分未完成|复核完成)，已复核 (\d+)/(\d+) 条。(.*)", "{0}. Reviewed {1}/{2} entries.{3}", (0, 3)),
     (rf"{_PROVIDER} 请求失败。(.*)", "{0} request failed.{1}", (1,)),
     (r"HTTP (\d+)。(.*)", "HTTP {0}.{1}", (1,)),
     (r"无法扫描游戏包（(.+?)）：(.*)", "Could not scan the game package ({0}).{1}", (1,)),
@@ -291,6 +294,6 @@ def localize(text: str, language: str = "zh-CN") -> str:
         if match:
             values = list(match.groups())
             if "label" in pattern.groupindex:
-                values[0] = _EXACT[values[0]]
+                values[0] = _EXACT.get(values[0], values[0])
             return template.format(*values)
     return text

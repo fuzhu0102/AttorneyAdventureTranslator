@@ -9,6 +9,8 @@ The translator is distributed under GPL-3.0-only. Third-party components retain 
 | Tree-sitter Python bindings and JavaScript grammar | MIT. [Python bindings](https://github.com/tree-sitter/py-tree-sitter) and [JavaScript grammar](https://github.com/tree-sitter/tree-sitter-javascript). |
 | PyJWT | MIT. [PyJWT source and license](https://github.com/jpadilla/pyjwt). |
 | Cryptography | Apache 2.0 or BSD 3-Clause. [Cryptography source and licenses](https://github.com/pyca/cryptography). Its wheels may include OpenSSL, which is provided under its own [license](https://www.openssl.org/source/license.html). |
+| cffi | MIT-0. [cffi source and license](https://github.com/python-cffi/cffi). |
+| pycparser | BSD 3-Clause. [pycparser source and license](https://github.com/eliben/pycparser). |
 | PyInstaller | [GPL with the executable bundling exception and Apache 2.0](https://pyinstaller.org/en/stable/license.html). |
 
 Release builds embed the license and notice files provided with the installed packages in the executable alongside this notice.

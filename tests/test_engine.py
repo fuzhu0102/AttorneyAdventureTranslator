@@ -98,6 +98,18 @@ class ReviewTests(unittest.TestCase):
                 engine.review([entry(translation="证物 {0}")], "zh-CN", self.config, cancel)
             request.assert_not_called()
 
+    def test_legacy_review_default_uses_keep_policy_without_overriding_custom_prompt(self):
+        legacy = engine.LEGACY_DEFAULT_REVIEW_PROMPT
+        data = [entry(translation="证人看到证物 {0}。")]
+        prompt = engine._llm_text(data, dict(self.config, review_prompt=legacy), "zh-CN", "suggestions")
+        self.assertIn("默认保留现有译文", prompt)
+        english = engine._llm_text(data, dict(self.config, review_prompt=legacy, ui_language="en"), "zh-CN", "suggestions")
+        self.assertIn("keep the current wording by default", english)
+        custom = legacy + "\n自定义复核要求"
+        prompt = engine._llm_text(data, dict(self.config, review_prompt=custom), "zh-CN", "suggestions")
+        self.assertIn("自定义复核要求", prompt)
+        self.assertNotIn("默认保留现有译文", prompt)
+
 
 class AdapterTests(unittest.TestCase):
     def test_partial_translation_matches_ids_and_rejects_bad_placeholders(self):
@@ -220,6 +232,21 @@ class AdapterTests(unittest.TestCase):
             self.assertIn("新初译", request.call_args.args[-1]["messages"][1]["content"])
             self.assertNotIn("保存的译文", request.call_args.args[-1]["messages"][1]["content"])
 
+    def test_hybrid_passes_fresh_draft_and_original_previous_to_polisher(self):
+        previous = "原文微调前的旧译文"
+        data = [entry(source="A witness.", previous=previous)]
+        secondary = {"provider": "Ollama", "model": "local", "mode": "hybrid",
+                     "prompt": "润色初译稿 {text}"}
+        config = {"provider": "DeepL Pro", "api_key": "fake", "mode": "hybrid", "secondary": secondary}
+        final = completion([("line-1", "一名证人。")])
+        with patch.object(engine, "_request_json", side_effect=[{"translations": [{"text": "机器新初译"}]}, final]) as request:
+            self.assertEqual(engine.translate(data, "zh-CN", config, Event()), {"line-1": "一名证人。"})
+        prompt = request.call_args.args[-1]["messages"][1]["content"]
+        rows = json.loads(prompt.split("\n\n润色初译稿 ", 1)[1])
+        self.assertEqual(rows[0]["draft"], "机器新初译")
+        self.assertEqual(rows[0]["previous"], previous)
+        self.assertIn("draft", prompt)
+
     def test_model_parameter_mapping_for_all_language_model_services(self):
         params = {"temperature": 0.25, "top_p": 0.9, "max_output_tokens": 500}
         cases = [
@@ -293,6 +320,46 @@ class AdapterTests(unittest.TestCase):
             self.assertIn("证人已准备就绪。", engine.test_connection(config))
             self.assertEqual(engine.list_models(config), ["model:tag", "second"])
             self.assertEqual(request.call_args.args[1], "http://localhost:11434/v1/models")
+
+    def test_connection_and_model_list_forward_cancel(self):
+        config = {"provider": "Ollama", "base_url": "http://localhost:11434", "model": "model:tag", "accept_partial_results": True}
+        cancel = Event()
+        responses = [completion([("connection-test", "证人已准备就绪。")]),
+                     {"data": [{"id": "model:tag"}]}]
+        with patch.object(engine, "_request_json", side_effect=responses) as request:
+            self.assertIn("证人已准备就绪。", engine.test_connection(config, cancel))
+            self.assertEqual(engine.list_models(config, cancel), ["model:tag"])
+            self.assertTrue(all(call.args[4] is cancel for call in request.call_args_list))
+        cancelled = Event()
+        cancelled.set()
+        with patch.object(engine, "_request_json", side_effect=AssertionError("must not request")) as request:
+            with self.assertRaises(engine.CancelledError):
+                engine.test_connection(config, cancelled)
+            with self.assertRaises(engine.CancelledError):
+                engine.list_models(config, cancelled)
+            request.assert_not_called()
+        with patch.object(engine, "subscription_models", return_value=[]) as subscription:
+            self.assertEqual(engine.list_models({"provider": engine.chatgpt_plan.PROVIDER}, cancel), [])
+            subscription.assert_called_once_with({"provider": engine.chatgpt_plan.PROVIDER}, cancel)
+
+    def test_context_translation_passes_previous_reference(self):
+        previous = "旧译文：证人看到证物 {0}。"
+        data = [entry(previous=previous)]
+        config = {"provider": "Ollama", "model": "local", "mode": "context", "prompt": "TRANSLATE {text}"}
+        final = completion([("line-1", "证人看到证物 {0}。")])
+        with patch.object(engine, "_request_json", return_value=final) as request:
+            result = engine.translate(data, "zh-CN", config, Event())
+        self.assertEqual(result, {"line-1": "证人看到证物 {0}。"})
+        payload = request.call_args.args[-1]
+        self.assertIn("previous", payload["messages"][0]["content"])
+        prompt = payload["messages"][1]["content"]
+        self.assertIn(previous, prompt)
+        rows = json.loads(prompt.split("\n\nTRANSLATE ", 1)[1])
+        self.assertEqual(rows[0]["previous"], previous)
+        self.assertIn("previous", engine._llm_text(
+            [entry(previous=previous, translation="保存的译文")], {"prompt": "{text}"}, "zh-CN", "context"))
+        self.assertIn("previous", engine._llm_text(data, {"prompt": "{text}"}, "zh-CN", "hybrid"))
+        self.assertNotIn("previous", engine._llm_text(data, {"prompt": "{text}"}, "zh-CN", "quick"))
 
 
 class HttpTests(unittest.TestCase):
