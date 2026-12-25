@@ -944,7 +944,7 @@ class BackendTests(unittest.TestCase):
         for component in ("cffi", "pycparser", "pyinstaller", "pyside6", "shiboken", "tree-sitter", "pyjwt", "cryptography"):
             self.assertIn(component, notices_text)
 
-        build = self.workspace / "build"
+        build = self.workspace.resolve() / "build"
         notices = build / "notices"
         notices.mkdir(parents=True)
         (notices / "stale.txt").write_text("old", encoding="utf-8")
@@ -953,6 +953,7 @@ class BackendTests(unittest.TestCase):
             release.write_notices()
         self.assertFalse((notices / "stale.txt").exists())
         self.assertTrue((notices / "LICENSE").is_file())
+        self.assertTrue((notices / "LGPL-3.0.txt").is_file())
         self.assertTrue((notices / "THIRD_PARTY_NOTICES.md").is_file())
 
 
