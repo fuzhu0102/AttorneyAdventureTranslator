@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 PACKAGES = (
     "PySide6-Essentials", "shiboken6", "tree-sitter", "tree-sitter-javascript",
-    "PyJWT", "cryptography", "cffi", "pycparser",
+    "PyInstaller", "PyJWT", "cryptography", "cffi", "pycparser",
 )
 
 
@@ -38,7 +38,9 @@ def write_version_resource():
 
 def write_notices():
     notices = BUILD / "notices"
-    notices.mkdir(exist_ok=True)
+    if notices.exists():
+        shutil.rmtree(notices)
+    notices.mkdir(parents=True)
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         shutil.copyfile(ROOT / name, notices / name)
     python_license = Path(sys.base_prefix) / "LICENSE.txt"

@@ -163,6 +163,83 @@ class ArchiveTests(unittest.TestCase):
             game.build(scanned, {entry["id"]: "以{0}继续"}, "zh-Hans", str(output))
         self.assertFalse(output.exists())
 
+    def test_template_bucket_priority_uses_longest_static_rule_rank(self):
+        if not shutil.which("node"):
+            self.skipTest("Node.js is required to execute the generated renderer")
+        short = game._Candidate(source="Hi {0}", context="ctx", key="short", expanded=("{0}",),
+                                priority=2, modes=1)
+        long = game._Candidate(source="{0} ending words", context="ctx", key="long", expanded=("{0}",),
+                               priority=2, modes=1)
+        facade = game._localization("./vendor.js", [(short, "短{0}"), (long, "长{0}")])
+        (self.root / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+        (self.root / "vendor.js").write_text(
+            "export const j = {jsx(type, props) { return {props}; }, jsxs(type, props) { return {props}; }};\n",
+            encoding="utf-8",
+        )
+        (self.root / "facade.js").write_bytes(facade)
+        check = self.root / "rank.mjs"
+        check.write_text(
+            'import assert from "node:assert/strict";\n'
+            'import {j} from "./facade.js";\n'
+            'assert.equal(j.jsx("p", {children:"Hi X ending words"}).props.children, "长Hi X");\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["node", str(check)], check=True)
+
+    def test_case_candidates_record_strings_in_data_key_lists(self):
+        dest = {}
+        groups = {}
+        game._case_candidates({
+            "lines": [
+                "First line from the witness.",
+                {"id": "nested", "line": "Nested line inside an object."},
+                ["Nested list sentence here."],
+            ],
+            "keywords": ["not a display data key"],
+        }, "demo", dest, groups)
+        sources = {candidate.source for candidate in dest.values()}
+        self.assertIn("First line from the witness.", sources)
+        self.assertIn("Nested line inside an object.", sources)
+        self.assertIn("Nested list sentence here.", sources)
+        self.assertNotIn("not a display data key", sources)
+
+    def test_add_fonts_only_touches_html_style_blocks(self):
+        html = (
+            '<!doctype html><html><head>'
+            '<style>body{font-family:Inter,sans-serif}</style>'
+            '<style>.x{--font-display:Inter, serif}</style>'
+            '</head><body>'
+            '<div style="font-family:Inter,sans-serif">Text</div>'
+            '<script>const css = "body{font-family:Inter,sans-serif}"; '
+            'const tag = "<style>p{font-family:Arial,sans-serif}</style>";</script>'
+            '</body></html>'
+        )
+        result = game._add_fonts(html, '"Microsoft YaHei","SimHei"')
+        head, tail = result.split("</head>", 1)
+        self.assertIn("Microsoft YaHei", head)
+        self.assertIn("SimHei", head)
+        self.assertEqual(result.count("Microsoft YaHei"), head.count("Microsoft YaHei"))
+        self.assertIn('style="font-family:Inter,sans-serif"', tail)
+        self.assertIn(
+            '<script>const css = "body{font-family:Inter,sans-serif}"; '
+            'const tag = "<style>p{font-family:Arial,sans-serif}</style>";</script>',
+            tail,
+        )
+
+    def test_scan_rejects_translated_archive_before_parsing_scripts(self):
+        source = dict(self.source)
+        source[game._FACADE] = b"export {};"
+        source[self.renderer] = b"export const broken = ("
+        header = {"files": {}}
+        offset = 0
+        for name, value in source.items():
+            self._add(header, name, {"size": len(value), "offset": str(offset),
+                                     "integrity": game._integrity(value, None)})
+            offset += len(value)
+        self.package.write_bytes(game._encode_header(header) + b"".join(source.values()))
+        with self.assertRaisesRegex(ValueError, "已包含翻译"):
+            game.scan(str(self.root))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 from base64 import urlsafe_b64encode
 from contextlib import contextmanager
 from datetime import datetime
+import errno
 import hashlib
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,10 +15,12 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import re
 import secrets
+import shutil
+import socket
 import ssl
 from tempfile import NamedTemporaryFile
 from threading import Event, Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -64,6 +67,14 @@ class PlanCancelled(PlanError):
     pass
 
 
+class _StoreCorrupt(PlanError):
+    pass
+
+
+class _LockTimeout(PlanError):
+    pass
+
+
 def _check(cancel):
     if cancel.is_set():
         raise PlanCancelled("已取消 ChatGPT 请求。")
@@ -72,6 +83,17 @@ def _check(cancel):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _CallbackServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = True
+    block_on_close = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def _safe_request_id(headers):
@@ -186,27 +208,26 @@ def _directory(config):
 
 
 @contextmanager
-def _locked(directory, cancel):
+def _locked(directory, cancel, *, timeout=25):
     """Coordinate token rotation and persistence across desktop processes."""
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        lock = (directory / "session.lock").open("ab+")
+        lock = (directory / "session.lock").open("a+b")
     except OSError:
         raise PlanError("无法访问 Windows 中的 ChatGPT 登录记录。") from None
     with lock:
-        if lock.tell() == 0:
-            lock.write(b"\0")
-            lock.flush()
-        deadline = monotonic() + 25
+        deadline = monotonic() + timeout
         while True:
             _check(cancel)
             lock.seek(0)
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 break
-            except OSError:
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise PlanError("无法访问 Windows 中的 ChatGPT 登录记录。") from None
                 if monotonic() >= deadline:
-                    raise PlanError("另一个窗口正在更新 ChatGPT 登录。请稍后重试。") from None
+                    raise _LockTimeout("另一个窗口正在更新 ChatGPT 登录。请稍后重试。") from None
                 cancel.wait(0.05)
         try:
             yield
@@ -223,7 +244,14 @@ def _atomic(path, data):
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temp, path)
+        for attempt in range(5):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                sleep(0.02 * 2 ** attempt)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
@@ -244,7 +272,7 @@ def _load(directory):
             return store
     except (OSError, ValueError, RecursionError):
         pass
-    raise PlanError("无法解密 Windows 中的 ChatGPT 登录记录。")
+    raise _StoreCorrupt("无法解密 Windows 中的 ChatGPT 登录记录。")
 
 
 def _save(directory, store):
@@ -254,6 +282,20 @@ def _save(directory, store):
         _atomic(directory / "accounts.bin", _protect(json.dumps(store, ensure_ascii=False).encode("utf-8")))
     except OSError:
         raise PlanError("无法保存 Windows 中的 ChatGPT 登录记录。") from None
+
+
+def _load_for_update(directory):
+    try:
+        return _load(directory), False
+    except _StoreCorrupt:
+        source = directory / "accounts.bin"
+        backup = directory / "accounts.bin.corrupt"
+        if source.exists() and not backup.exists():
+            try:
+                shutil.copyfile(source, backup)
+            except OSError:
+                raise PlanError("无法保存 Windows 中的 ChatGPT 登录记录。") from None
+        return {"active": "", "accounts": {}}, True
 
 
 def _host_id(directory):
@@ -284,13 +326,27 @@ def _state(record):
     return "expired"
 
 
+def _load_read_only(directory):
+    try:
+        with _locked(directory, Event(), timeout=0.3):
+            return _load(directory)
+    except _LockTimeout:
+        return _load(directory)
+
+
 def account(config):
-    record = _active(_load(_directory(config)))
+    directory = _directory(config)
+    if not (directory / "accounts.bin").exists():
+        return {"name": "", "state": "signed_out"}
+    record = _active(_load_read_only(directory))
     return {"name": record.get("name", ""), "state": _state(record)}
 
 
 def accounts(config):
-    store = _load(_directory(config))
+    directory = _directory(config)
+    if not (directory / "accounts.bin").exists():
+        return []
+    store = _load_read_only(directory)
     return [{"client_id": key, "name": value["name"], "state": _state(value), "active": key == store["active"]}
             for key, value in store["accounts"].items()]
 
@@ -329,11 +385,7 @@ def _login_attempt(client_id, prior, host, config, cancel):
                          and secrets.compare_digest(state, returned))
             except ValueError:
                 valid = False
-            if valid:
-                try:
-                    received.put_nowait({key: items[0] for key, items in values.items()})
-                except Full:
-                    valid = False
+            payload = {key: items[0] for key, items in values.items()} if valid else None
             text = ("返回应用完成 ChatGPT 登录。<br>Return to the app to finish signing in."
                     if valid else "无效的登录回调。<br>Invalid sign-in callback.")
             body = ("<!doctype html><meta charset=utf-8><title>ChatGPT</title><p>" + text + "</p>").encode("utf-8")
@@ -346,11 +398,17 @@ def _login_attempt(client_id, prior, host, config, cancel):
             try:
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
             except OSError:
                 pass
+            if valid:
+                try:
+                    received.put_nowait(payload)
+                except Full:
+                    pass
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = _CallbackServer(("127.0.0.1", 0), Handler)
     except OSError:
         raise PlanError("无法启动 ChatGPT 登录回调。请重试。") from None
     with server:
@@ -488,7 +546,7 @@ def _display_name(claims):
 def sign_in(config, cancel):
     directory = _directory(config)
     with _locked(directory, cancel):
-        store = _load(directory)
+        store, _ = _load_for_update(directory)
         prior = {} if config.get("new_account") else _active(store)
         host = _host_id(directory)
     client_id = prior.get("client_id", "dynamic_agent_client")
@@ -513,7 +571,7 @@ def sign_in(config, cancel):
     record = {"client_id": issued, "subject": claims["sub"], "name": _display_name(claims),
               "id_token": token, **_token_set(data)}
     with _locked(directory, cancel):
-        store = _load(directory)
+        store, _ = _load_for_update(directory)
         existing = store["accounts"].get(issued)
         if existing and existing["subject"] != record["subject"]:
             raise PlanError("ChatGPT 返回的身份与所选账号不匹配。")
@@ -533,7 +591,10 @@ def sign_out(config):
     cancel = Event()
     unconfirmed = False
     with _locked(directory, cancel):
-        store = _load(directory)
+        store, recovered = _load_for_update(directory)
+        if recovered:
+            _save(directory, store)
+            return "已退出 ChatGPT 登录。"
         record = _active(store)
         if not record:
             return "已退出 ChatGPT 登录。"
@@ -701,7 +762,10 @@ def _read_sse(response, cancel):
                 raise PlanError("ChatGPT 未返回可用的文本。", request_id=request_id)
             return text
         elif kind in ("response.failed", "error"):
-            detail = result.get("error") if kind == "response.failed" else event
+            if kind == "response.failed":
+                detail = result.get("error")
+            else:
+                detail = event["error"] if isinstance(event.get("error"), dict) else event
             raise _api_error(0, {"error": detail}, request_id)
         elif kind == "response.incomplete":
             raise PlanError("ChatGPT 未完成此次响应。请减小批次后重试。", request_id=request_id)

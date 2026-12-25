@@ -155,6 +155,14 @@ def row(*items, spacing: int = 8) -> QHBoxLayout:
     return layout
 
 
+def tooltip_html(value: object) -> str:
+    """Render plain text literally inside a Qt rich-text tooltip."""
+    text = str(value)
+    if not text:
+        return ""
+    return f'<span style="white-space: pre-wrap;">{escape(text)}</span>'
+
+
 def with_help(control: QWidget, topic: str) -> QWidget:
     """Keep contextual help next to its control and in the keyboard tab order."""
     description = help_text(topic)
@@ -214,6 +222,14 @@ def set_combo(combo: QComboBox, value: str) -> None:
         index = combo.findText(value)
     if index >= 0:
         combo.setCurrentIndex(index)
+
+
+def bounded_int(source: dict, key: str, default: int, low: int, high: int) -> int:
+    """Return a stored integer only when its type and range are safe."""
+    value = source.get(key, default)
+    if type(value) is not int or not low <= value <= high:
+        return default
+    return value
 
 
 def offer_error(parent: QWidget, title: str, error: object) -> None:
@@ -277,8 +293,8 @@ class MemoryTable(QAbstractTableModel):
             return None
         entry = self.entries[index.row()]
         status = tr("已锁定") if entry.get("locked") else tr("已翻译") if entry.get("translation") else tr("未翻译")
-        value = (status, entry.get("source", ""), entry.get("translation", ""))[index.column()]
-        return str(value or "")
+        text = str((status, entry.get("source", ""), entry.get("translation", ""))[index.column()] or "")
+        return tooltip_html(text) if role == Qt.ItemDataRole.ToolTipRole else text
 
 
 class MemoryFilter(QSortFilterProxyModel):
@@ -366,8 +382,10 @@ class ReviewTable(QAbstractTableModel):
         suggestion = self.suggestions[index.row()]
         key = self.COLUMNS[index.column()][1]
         if key == "stale":
-            return tr("已失效" if suggestion.get("stale") else "待确认")
-        return str(suggestion.get(key) or "")
+            text = tr("已失效" if suggestion.get("stale") else "待确认")
+        else:
+            text = str(suggestion.get(key) or "")
+        return tooltip_html(text) if role == Qt.ItemDataRole.ToolTipRole else text
 
 
 class ReviewSuggestions(QDialog):
@@ -512,6 +530,7 @@ class ServiceFields(QWidget):
         self.test = button(tr("测试连接"), lambda: self.owner.check_service(self, models=False))
         self.llm_params = {}
         self.llm_extra = {}
+        self.key_decrypt_failed = False
         self.subscription_state = "signed_out"
         self.parameters = button(tr("模型参数…"), self.edit_parameters)
         form_row(self.form, "服务", self.provider)
@@ -561,6 +580,7 @@ class ServiceFields(QWidget):
         self.remember.setChecked(False)
         self.llm_params = {}
         self.llm_extra = {}
+        self.key_decrypt_failed = False
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.show_key.setText(tr("显示"))
         self.refresh()
@@ -632,20 +652,31 @@ class ServiceFields(QWidget):
             control.setEnabled(connected)
 
     def load(self, values: dict) -> None:
-        set_combo(self.provider, str(values.get("provider", "")))
-        self.key.setText(str(values.get("api_key") or ""))
+        if not isinstance(values, dict):
+            values = {}
+        requested_provider = str(values.get("provider", ""))
+        set_combo(self.provider, requested_provider)
+        invalid_provider = self.provider.findData(requested_provider) < 0
+        if invalid_provider:
+            self.provider.setCurrentIndex(0)
+        self.key.setText("" if invalid_provider else str(values.get("api_key") or ""))
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.show_key.setText(tr("显示"))
-        self.remember.setChecked(bool(values.get("remember")))
+        self.key_decrypt_failed = False if invalid_provider else bool(values.get("key_decrypt_failed"))
+        self.remember.setChecked(False if invalid_provider else bool(values.get("remember")))
         self.region.setText(str(values.get("region") or ""))
         self.base_url.setText(str(values.get("base_url") or ""))
         self.model.setText(str(values.get("model") or ""))
         provider = self.provider.currentData()
-        self.llm_params = dict(values.get("llm_params") or {})
-        self.llm_extra = dict(values.get("llm_extra") or {})
+        stored_params, stored_extra = values.get("llm_params"), values.get("llm_extra")
+        self.llm_params = dict(stored_params) if isinstance(stored_params, dict) else {}
+        self.llm_extra = dict(stored_extra) if isinstance(stored_extra, dict) else {}
         if provider != SUBSCRIPTION and provider in engine.LLM_PROVIDERS and "llm_params" not in values and "temperature" in values:
-            legacy_config = {"temperature": values["temperature"]}
-            legacy = engine.model_request_options(provider, self.model.text(), legacy_config)
+            try:
+                legacy_config = {"temperature": values["temperature"]}
+                legacy = engine.model_request_options(provider, self.model.text(), legacy_config)
+            except (engine.TranslationError, TypeError, ValueError):
+                legacy = {}
             if "temperature" in legacy:
                 self.llm_params["temperature"] = legacy["temperature"]
             if "thinking" in legacy:
@@ -761,13 +792,20 @@ class Window(QMainWindow):
         self.setMinimumSize(790, 510)
         available = self.screen().availableGeometry()
         self.resize(min(1160, available.width() - 24), min(810, available.height() - 44))
-        self.settings = backend.load_settings() or {}
+        loaded_settings = backend.load_settings()
+        self.settings = loaded_settings if isinstance(loaded_settings, dict) else {}
         self.ui_language = "en" if self.settings.get("ui_language") == "en" else "zh-CN"
         set_language(QApplication.instance(), self.ui_language)
-        self.profiles = self.settings.get("profiles") or {"默认": {}}
-        self.profile_name = self.settings.get("active_profile", "默认")
-        if self.profile_name not in self.profiles:
-            self.profile_name = next(iter(self.profiles))
+        stored_profiles = self.settings.get("profiles")
+        if isinstance(stored_profiles, dict):
+            self.profiles = {str(name): value if isinstance(value, dict) else {}
+                             for name, value in stored_profiles.items()}
+        else:
+            self.profiles = {}
+        if not self.profiles:
+            self.profiles = {"默认": {}}
+        active_profile = self.settings.get("active_profile")
+        self.profile_name = active_profile if isinstance(active_profile, str) and active_profile in self.profiles else next(iter(self.profiles))
         self.project = None
         self.project_folder = ""
         self.project_target = ""
@@ -1124,6 +1162,9 @@ class Window(QMainWindow):
         self.review_scope_help = label("", "Body", wrap=True)
         review_fields.addRow("", self.review_scope_help)
         self.review_scope.currentIndexChanged.connect(self.refresh_review_scope)
+        self.review_batch_size = self.spin(1, 200, tr(" 条"))
+        self.review_batch_size.setValue(100)
+        form_row(review_fields, "复核每批条数", self.review_batch_size)
         self.review_context_depth = self.spin(0, 30, tr(" 条"))
         self.review_context_depth.setToolTip(tr("同一原文序列前后的条数。0 表示只提供待复核条目及其位置。"))
         form_row(review_fields, "前后文各取条数", self.review_context_depth)
@@ -1184,14 +1225,24 @@ class Window(QMainWindow):
         self.profile_picker.blockSignals(blocked)
 
     def load_profile(self) -> None:
-        profile = self.profiles[self.profile_name]
+        profile = self.profiles.get(self.profile_name)
+        if not isinstance(profile, dict):
+            profile = {}
+        secondary = profile.get("secondary")
+        if not isinstance(secondary, dict):
+            secondary = {}
         self.primary_fields.load({"provider": engine.PROVIDERS[0], **profile})
-        self.secondary_fields.load({"provider": engine.LLM_PROVIDERS[0], **(profile.get("secondary") or {})})
-        mode = str(profile.get("mode") or "quick")
+        self.secondary_fields.load({"provider": engine.LLM_PROVIDERS[0], **secondary})
+        self.update_key_decrypt_hint(loading=True)
+        mode = profile.get("mode")
+        if not isinstance(mode, str) or mode not in ("quick", "context", "hybrid", "review"):
+            mode = "quick"
         if mode == "review":
             mode = "context" if self.primary_fields.provider.currentData() in engine.LLM_PROVIDERS else "quick"
         set_combo(self.mode, mode)
-        stored_prompt = str(profile.get("prompt", engine.DEFAULT_PROMPT))
+        stored_prompt = profile.get("prompt", engine.DEFAULT_PROMPT)
+        if not isinstance(stored_prompt, str):
+            stored_prompt = engine.DEFAULT_PROMPT
         for preset in PRESETS:
             if any(stored_prompt == self.preset_text(preset, language, legacy=legacy)
                    for language in ("zh-CN", "en") for legacy in (False, True)):
@@ -1200,23 +1251,37 @@ class Window(QMainWindow):
                 break
         self.prompt.setPlainText(stored_prompt)
         review_default = self.default_review_prompt()
-        stored_review = str(profile.get("review_prompt", review_default))
+        stored_review = profile.get("review_prompt", review_default)
+        if not isinstance(stored_review, str):
+            stored_review = review_default
         if stored_review in (engine.DEFAULT_REVIEW_PROMPT, messages.DEFAULT_REVIEW_PROMPT_EN):
             stored_review = review_default
         self.review_prompt.setPlainText(stored_review)
-        set_combo(self.review_scope, str(profile.get("review_scope") or "single"))
-        self.review_context_depth.setValue(int(profile.get("review_context_depth", 12)))
+        scope = profile.get("review_scope")
+        set_combo(self.review_scope, scope if isinstance(scope, str) and scope in ("single", "segment") else "single")
+        self.review_batch_size.setValue(bounded_int(profile, "review_batch_size", 100, 1, 200))
+        self.review_context_depth.setValue(bounded_int(profile, "review_context_depth", 12, 0, 30))
         self.refresh_review_scope()
-        self.glossary.setPlainText(str(profile.get("glossary") or ""))
-        self.timeout.setValue(int(profile.get("timeout", 60)))
-        self.retries.setValue(int(profile.get("retries", 2)))
-        self.batch_size.setValue(int(profile.get("batch_size", 20)))
-        self.concurrency.setValue(int(profile.get("concurrency", 2)))
+        glossary = profile.get("glossary")
+        self.glossary.setPlainText(glossary if isinstance(glossary, str) else "")
+        self.timeout.setValue(bounded_int(profile, "timeout", 60, 5, 600))
+        self.retries.setValue(bounded_int(profile, "retries", 2, 0, 8))
+        self.batch_size.setValue(bounded_int(profile, "batch_size", 20, 1, 100))
+        self.concurrency.setValue(bounded_int(profile, "concurrency", 2, 2, 8))
         self.parallel.setChecked(bool(profile.get("parallel", False)))
         self.concurrency.setEnabled(self.parallel.isChecked())
-        self.context_depth.setValue(int(profile.get("context_depth", 4)))
+        self.context_depth.setValue(bounded_int(profile, "context_depth", 4, 0, 30))
         self.refresh_context_depth()
         self.refresh_mode()
+
+    def update_key_decrypt_hint(self, *, loading: bool = False) -> bool:
+        failed = any(fields.key_decrypt_failed and not fields.key.text().strip()
+                     for fields in (self.primary_fields, self.secondary_fields))
+        if failed:
+            self.saved_hint.setText(messages.localize("Windows 无法处理已保存的凭证。请重新输入。", self.ui_language))
+        elif loading:
+            self.saved_hint.setText(tr("未勾选记住密钥时，密钥只用于当前会话。"))
+        return failed
 
     def refresh_mode(self) -> None:
         if not hasattr(self, "secondary_card") or not hasattr(self, "prompt_card"):
@@ -1233,7 +1298,10 @@ class Window(QMainWindow):
         self.context_note.setText(tr(note, count=value * 2))
 
     def refresh_review_scope(self) -> None:
-        if self.review_scope.currentData() == "segment":
+        segment = self.review_scope.currentData() == "segment"
+        if hasattr(self, "review_batch_size"):
+            self.review_batch_size.setEnabled(segment)
+        if segment:
             text = "每次请求复核同一段落或界面中的多条译文，并附上指定范围内的前后原文。"
         else:
             text = "每次请求复核一条译文，并附上指定范围内的前后原文。"
@@ -1248,19 +1316,37 @@ class Window(QMainWindow):
             offer_error(self, tr("无法打开数据文件夹"), error)
 
     def collect_profile(self) -> dict:
+        primary = self.primary_fields.values()
+        secondary = self.secondary_fields.values()
+        if self.primary_fields.key_decrypt_failed and not primary["api_key"]:
+            primary["key_decrypt_failed"] = True
+        if self.secondary_fields.key_decrypt_failed and not secondary["api_key"]:
+            secondary["key_decrypt_failed"] = True
         return {
-            **self.primary_fields.values(), "mode": self.mode.currentData(),
+            **primary, "mode": self.mode.currentData(),
             "prompt": self.prompt.toPlainText(), "glossary": self.glossary.toPlainText(),
             "timeout": self.timeout.value(), "retries": self.retries.value(),
             "batch_size": self.batch_size.value(), "concurrency": self.concurrency.value(),
             "parallel": self.parallel.isChecked(), "context_depth": self.context_depth.value(),
-            "review_scope": self.review_scope.currentData(), "review_context_depth": self.review_context_depth.value(),
+            "review_scope": self.review_scope.currentData(), "review_batch_size": self.review_batch_size.value(),
+            "review_context_depth": self.review_context_depth.value(),
             "review_prompt": self.review_prompt.toPlainText(),
-            "secondary": self.secondary_fields.values(),
+            "secondary": secondary,
         }
 
     def save_settings(self) -> bool:
-        self.profiles[self.profile_name] = self.collect_profile()
+        profile = self.collect_profile()
+        previous = self.profiles.get(self.profile_name)
+        if isinstance(previous, dict):
+            for target, old in ((profile, previous), (profile.get("secondary"), previous.get("secondary"))):
+                if not (isinstance(target, dict) and isinstance(old, dict)
+                        and target.get("key_decrypt_failed") and target.get("remember")
+                        and not target.get("api_key")):
+                    continue
+                protected = old.get("protected_key")
+                if protected is not None and protected != "":
+                    target["protected_key"] = protected
+        self.profiles[self.profile_name] = profile
         self.settings.update({
             "profiles": self.profiles, "active_profile": self.profile_name,
             "game_folder": self.game_folder(), "target": self.target_tag() or self.settings.get("target", "zh-CN"),
@@ -1273,7 +1359,11 @@ class Window(QMainWindow):
             self.saved_hint.setText(tr("保存设置失败。{error}", error=messages.localize(str(error), self.ui_language)))
             return False
         self._save_error = ""
-        self.saved_hint.setText(tr("已保存。未勾选记住密钥时，密钥只用于当前会话。"))
+        for fields in (self.primary_fields, self.secondary_fields):
+            if fields.key.text().strip() or not fields.remember.isChecked():
+                fields.key_decrypt_failed = False
+        if not self.update_key_decrypt_hint():
+            self.saved_hint.setText(tr("已保存。未勾选记住密钥时，密钥只用于当前会话。"))
         return True
 
     def save_clicked(self) -> None:
@@ -1311,9 +1401,37 @@ class Window(QMainWindow):
 
     def rename_profile(self) -> None:
         if name := self.profile_input(tr("重命名配置方案"), self.profile_name):
-            self.profiles.pop(self.profile_name)
+            old_name = self.profile_name
+            old_profile = self.profiles.get(old_name)
+            old_profile = old_profile if isinstance(old_profile, dict) else {}
+            disk_profile = {}
+            try:
+                stored = json.loads((backend.DATA / "config.json").read_text(encoding="utf-8-sig"))
+                profiles = stored.get("profiles") if isinstance(stored, dict) else None
+                if isinstance(profiles, dict) and isinstance(profiles.get(old_name), dict):
+                    disk_profile = profiles[old_name]
+            except (OSError, ValueError):
+                pass
+            self.profiles.pop(old_name)
             self.profile_name = name
-            self.profiles[name] = self.collect_profile()
+            profile = self.collect_profile()
+            for target, old, disk in (
+                (profile, old_profile, disk_profile),
+                (profile.get("secondary"), old_profile.get("secondary"), disk_profile.get("secondary")),
+            ):
+                if not isinstance(target, dict):
+                    continue
+                old = old if isinstance(old, dict) else {}
+                disk = disk if isinstance(disk, dict) else {}
+                if not (target.get("key_decrypt_failed") and target.get("remember")
+                        and not target.get("api_key")):
+                    continue
+                protected = old.get("protected_key") if old.get("provider") == target.get("provider") else None
+                if (protected is None or protected == "") and disk.get("provider") == target.get("provider"):
+                    protected = disk.get("protected_key")
+                if protected is not None and protected != "":
+                    target["protected_key"] = protected
+            self.profiles[name] = profile
             self.set_profile_items()
             self.save_settings()
             self.refresh()
@@ -1364,9 +1482,9 @@ class Window(QMainWindow):
                 self.start_job("获取模型", lambda job: engine.subscription_models(config, job.cancel),
                                lambda entries: self.pick_subscription_model(fields, entries))
             else:
-                self.start_job("获取模型", lambda job: engine.list_models(config), lambda names: self.pick_model(fields, names))
+                self.start_job("获取模型", lambda job: engine.list_models(config, job.cancel), lambda names: self.pick_model(fields, names))
         else:
-            self.start_job("测试连接", lambda job: engine.test_connection(config), self.connection_ok)
+            self.start_job("测试连接", lambda job: engine.test_connection(config, job.cancel), self.connection_ok)
 
     def open_chatgpt_usage(self) -> None:
         if not QDesktopServices.openUrl(QUrl(USAGE_URL)):
@@ -1752,6 +1870,7 @@ class Window(QMainWindow):
     def start_job(self, name: str, action: Callable, done: Callable, *, report_error: bool = True) -> None:
         if self._worker is not None:
             return
+        self._close_after_job = False
         self._job_name = name
         self._on_success = done
         self._report_error = report_error
@@ -1847,7 +1966,7 @@ class Window(QMainWindow):
             chars = sum(len(str(entry.get("source") or "")) for entry in remaining)
             version = str(project.version) if project is not None else "—"
             self.version.setText(version)
-            self.version.setToolTip(version)
+            self.version.setToolTip(tooltip_html(version))
             self.source_count.setText(f"{len(entries):,}" if project is not None else "—")
             self.translated_count.setText(f"{translated:,}" if project is not None else "—")
             self._translated = translated
@@ -1914,11 +2033,17 @@ class Window(QMainWindow):
     def closeEvent(self, event) -> None:
         if self._worker is not None:
             event.ignore()
-            if not self._close_after_job and confirm(self, tr("任务正在运行"), tr("当前任务结束后关闭窗口？"), tr("结束后关闭")):
+            if self._close_after_job:
+                return
+            if not confirm(self, tr("任务正在运行"), tr("当前任务结束后关闭窗口？"), tr("结束后关闭")):
+                return
+            if self._worker is not None:
                 self._close_after_job = True
-                self.cancel_translation()
-                self.cancel_subscription_sign_in()
-            return
+                self._worker.cancel.set()
+                if self._job_name in WORK_JOBS:
+                    self.cancel_translation()
+                return
+            # The job finished while the modal confirmation was open.
         if not self.save_settings() and not confirm(self, tr("保存设置失败"), tr("{error}\n\n关闭窗口会丢失未保存的设置。", error=messages.localize(self._save_error, self.ui_language)), tr("关闭窗口")):
             event.ignore()
             self._close_after_job = False
@@ -1951,9 +2076,13 @@ def self_test(app: QApplication) -> int:
             assert window.prompt.toPlainText() == engine.DEFAULT_PROMPT
             assert window.review_prompt.toPlainText() == engine.DEFAULT_REVIEW_PROMPT
             assert window.review_scope.currentData() == "single"
+            assert window.review_batch_size.value() == 100
+            assert not window.review_batch_size.isEnabled()
             assert window.review_context_depth.value() == 12
             assert window.review_context_depth.isVisible()
             set_combo(window.review_scope, "segment")
+            assert window.review_batch_size.isEnabled()
+            window.review_batch_size.setValue(37)
             window.review_context_depth.setValue(7)
             assert not window.context_row.isVisible()
             assert not window.concurrency.isEnabled()
@@ -1980,6 +2109,7 @@ def self_test(app: QApplication) -> int:
             assert window.prompt.toPlainText() == messages.DEFAULT_PROMPT_EN
             assert window.review_prompt.toPlainText() == messages.DEFAULT_REVIEW_PROMPT_EN
             assert window.review_scope.currentData() == "segment"
+            assert window.review_batch_size.value() == 37 and window.review_batch_size.isEnabled()
             assert window.review_context_depth.value() == 7
             assert window.parallel.isChecked() and window.concurrency.value() == 4
             assert window.context_depth.value() == 9
@@ -2071,6 +2201,7 @@ def self_test(app: QApplication) -> int:
             assert profile["parallel"] and profile["concurrency"] == 4
             assert profile["context_depth"] == 9 and profile["llm_extra"]["top_k"] == 20
             assert profile["review_scope"] == "segment" and profile["review_context_depth"] == 7
+            assert profile["review_batch_size"] == 37
             assert profile["review_prompt"] == "Preserve the edited review prompt."
             window.close()
         return 0

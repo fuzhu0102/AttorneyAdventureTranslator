@@ -29,6 +29,7 @@ _APPLICATION_ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "froz
 DATA = _APPLICATION_ROOT
 LEGACY_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "AttorneyAdventureTranslator"
 GAME = "Alien Attorney Adventure"
+GAME_NAMES = ("Attorney Adventure", GAME)
 _WRITABLE_FOLDER = "无法写入程序数据。请将程序放在您有写入权限的文件夹。"
 
 
@@ -37,19 +38,35 @@ def memory_dir():
 
 
 def detect_game():
-    roots = [Path("E:/steam"), Path(os.getenv("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Steam"]
+    roots = []
+
+    def add_root(candidate):
+        try:
+            path = Path(candidate)
+        except (TypeError, ValueError):
+            return
+        if all(str(path).casefold() != str(existing).casefold() for existing in roots):
+            roots.append(path)
+
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
             root = Path(winreg.QueryValueEx(key, "SteamPath")[0])
-        roots.insert(0, root)
-        libraries = (root / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8")
-        roots.extend(Path(d.replace("\\\\", "\\")) for d in re.findall(r'"path"\s+"([^"]+)"', libraries))
-    except OSError:
+        add_root(root)
+        libraries = (root / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8-sig")
+        for directory in re.findall(r'"path"\s+"([^"]+)"', libraries):
+            add_root(directory.replace("\\\\", "\\"))
+    except (OSError, ValueError, TypeError):
         pass
+    for variable, default in (("ProgramFiles(x86)", "C:/Program Files (x86)"),
+                              ("ProgramFiles", "C:/Program Files")):
+        program_files = os.getenv(variable, default)
+        if program_files:
+            add_root(Path(program_files) / "Steam")
     for root in roots:
-        folder = root / "steamapps/common" / GAME
-        if (folder / "resources/app.asar").is_file():
-            return str(folder)
+        for game in GAME_NAMES:
+            folder = root / "steamapps/common" / game
+            if (folder / "resources/app.asar").is_file():
+                return str(folder)
     return ""
 
 
@@ -78,14 +95,54 @@ def _credentials(value, decrypt):
     if not isinstance(value, dict):
         return value
     result = {k: _credentials(v, decrypt) for k, v in value.items()
-              if k not in {"api_key", "protected_key"}}
-    if decrypt and value.get("protected_key"):
-        try:
-            result["api_key"] = _protect(base64.b64decode(value["protected_key"]), True).decode()
-        except (ValueError, OSError):
-            result["api_key"] = ""
-    if not decrypt and value.get("remember") and value.get("api_key"):
+              if k not in {"api_key", "protected_key", "key_decrypt_failed"}}
+    protected = value.get("protected_key")
+    if decrypt:
+        if protected is not None and protected != "":
+            if isinstance(protected, str):
+                try:
+                    result["api_key"] = _protect(base64.b64decode(protected), True).decode()
+                except (ValueError, OSError, TypeError):
+                    result["api_key"] = ""
+                    result["protected_key"] = protected
+                    result["key_decrypt_failed"] = True
+            else:
+                result["api_key"] = ""
+                result["protected_key"] = protected
+                result["key_decrypt_failed"] = True
+    elif value.get("remember") and isinstance(value.get("api_key"), str) and value["api_key"]:
         result["protected_key"] = base64.b64encode(_protect(value["api_key"].encode())).decode()
+    elif value.get("remember") and protected is not None and protected != "":
+        result["protected_key"] = protected
+    return result
+
+
+def _merge_protected(value, previous):
+    if isinstance(value, list):
+        if isinstance(previous, list):
+            return [_merge_protected(item, previous[index] if index < len(previous) else None)
+                    for index, item in enumerate(value)]
+        return [_merge_protected(item, None) for item in value]
+    if not isinstance(value, dict):
+        return value
+    previous = previous if isinstance(previous, dict) else {}
+    result = {key: _merge_protected(item, previous.get(key))
+              for key, item in value.items() if key != "protected_key"}
+    incoming = value.get("protected_key")
+    if incoming is not None and incoming != "":
+        if "provider" in previous and value.get("provider") != previous.get("provider"):
+            protected = ""
+        else:
+            protected = incoming
+    else:
+        protected = ""
+        same_provider = not ("provider" in value or "provider" in previous) or (
+            value.get("provider") == previous.get("provider"))
+        if value.get("key_decrypt_failed") and same_provider:
+            protected = previous.get("protected_key") or ""
+    if (protected is not None and protected != "" and value.get("remember")
+            and not (isinstance(value.get("api_key"), str) and value["api_key"])):
+        result["protected_key"] = protected
     return result
 
 
@@ -103,20 +160,35 @@ def _write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with _temporary(path.parent) as tmp:
         tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * 2 ** attempt)
+
+
+def _is_junction(path):
+    return bool(getattr(path, "is_junction", lambda: False)())
 
 
 def _normal_file(path):
-    return path.is_file() and not path.is_symlink()
+    return path.is_file() and not path.is_symlink() and not _is_junction(path)
 
 
 def _normal_directory(path):
-    return path.is_dir() and not (path.is_symlink() or path.is_junction())
+    return path.is_dir() and not (path.is_symlink() or _is_junction(path))
 
 
 @contextmanager
 def _migration_lock(directory):
-    with (directory / ".legacy-migration.lock").open("a+b") as handle:
+    try:
+        handle = (directory / ".legacy-migration.lock").open("a+b")
+    except PermissionError as error:
+        raise OSError(_WRITABLE_FOLDER) from error
+    with handle:
         deadline = time.monotonic() + 30
         while True:
             handle.seek(0)
@@ -146,7 +218,8 @@ def _publish_new(staged, target):
 
 def _strip_plaintext_keys(node):
     if isinstance(node, dict):
-        return {key: _strip_plaintext_keys(value) for key, value in node.items() if key != "api_key"}
+        return {key: _strip_plaintext_keys(value) for key, value in node.items()
+                if key not in {"api_key", "key_decrypt_failed"}}
     if isinstance(node, list):
         return [_strip_plaintext_keys(value) for value in node]
     return node
@@ -173,7 +246,7 @@ def _migrate_originals(old, new):
         if not re.fullmatch(r"[0-9a-f]{20}", game_folder.name) or not _normal_directory(game_folder):
             continue
         target = new / game_folder.name
-        if target.exists() or target.is_symlink():
+        if target.exists() or target.is_symlink() or _is_junction(target):
             continue
         record = game_folder / "install.json"
         record_bytes = record.read_bytes() if _normal_file(record) else None
@@ -186,17 +259,51 @@ def _migrate_originals(old, new):
                 archives.append(resources / "app.asar")
         if not archives and record_bytes is None:
             continue
-        new.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".migration-", dir=new) as folder:
+        try:
+            new.mkdir(parents=True, exist_ok=True)
+            folder_context = tempfile.TemporaryDirectory(prefix=".migration-", dir=new)
+        except PermissionError as error:
+            raise OSError(_WRITABLE_FOLDER) from error
+        with folder_context as folder:
             staged = Path(folder) / game_folder.name
-            staged.mkdir()
+            try:
+                staged.mkdir()
+            except PermissionError as error:
+                raise OSError(_WRITABLE_FOLDER) from error
             for source in archives:
+                source_file = source.open("rb")
                 destination = staged / source.relative_to(game_folder)
-                destination.parent.mkdir(parents=True)
-                shutil.copyfile(source, destination)
+                destination_file = None
+                try:
+                    try:
+                        destination.parent.mkdir(parents=True)
+                        destination_file = destination.open("wb")
+                    except PermissionError as error:
+                        raise OSError(_WRITABLE_FOLDER) from error
+                    while True:
+                        data = source_file.read(1024 * 1024)
+                        if not data:
+                            break
+                        try:
+                            destination_file.write(data)
+                        except PermissionError as error:
+                            raise OSError(_WRITABLE_FOLDER) from error
+                finally:
+                    source_file.close()
+                    if destination_file is not None:
+                        try:
+                            destination_file.close()
+                        except PermissionError as error:
+                            raise OSError(_WRITABLE_FOLDER) from error
             if record_bytes is not None:
-                (staged / record.name).write_bytes(record_bytes)
-            _publish_new(staged, target)
+                try:
+                    (staged / record.name).write_bytes(record_bytes)
+                except PermissionError as error:
+                    raise OSError(_WRITABLE_FOLDER) from error
+            try:
+                _publish_new(staged, target)
+            except PermissionError as error:
+                raise OSError(_WRITABLE_FOLDER) from error
 
 
 def _migrate_legacy(legacy):
@@ -205,36 +312,54 @@ def _migrate_legacy(legacy):
             return
         memory = memory_dir()
         marker = memory / ".legacy-migrated-v1"
-        if marker.is_file():
+        if marker.is_file() and not marker.is_symlink() and not _is_junction(marker):
             return
         old_config = legacy / "settings.json"
         old_database = legacy / "translations.db"
         old_originals = legacy / "originals"
         if not (_normal_file(old_config) or _normal_file(old_database) or _normal_directory(old_originals)):
             return
-        memory.mkdir(parents=True, exist_ok=True)
+        try:
+            memory.mkdir(parents=True, exist_ok=True)
+        except PermissionError as error:
+            raise OSError(_WRITABLE_FOLDER) from error
         with _migration_lock(memory):
-            if marker.is_file():
+            if marker.is_file() and not marker.is_symlink() and not _is_junction(marker):
                 return
             config_path = DATA / "config.json"
-            if _normal_file(old_config) and not (config_path.exists() or config_path.is_symlink()):
-                settings = json.loads(old_config.read_text(encoding="utf-8"))
-                if not isinstance(settings, dict):
-                    raise ValueError("旧版配置的格式不正确。")
-                with _temporary(DATA) as tmp:
-                    tmp.write_text(json.dumps(_strip_plaintext_keys(settings), ensure_ascii=False, indent=2),
-                                   encoding="utf-8")
-                    _publish_new(tmp, config_path)
+            if (_normal_file(old_config)
+                    and not (config_path.exists() or config_path.is_symlink() or _is_junction(config_path))):
+                try:
+                    settings = json.loads(old_config.read_text(encoding="utf-8-sig"))
+                except (ValueError, UnicodeError):
+                    settings = None
+                if isinstance(settings, dict):
+                    try:
+                        with _temporary(DATA) as tmp:
+                            tmp.write_text(json.dumps(_strip_plaintext_keys(settings), ensure_ascii=False, indent=2),
+                                           encoding="utf-8")
+                            _publish_new(tmp, config_path)
+                    except PermissionError as error:
+                        raise OSError(_WRITABLE_FOLDER) from error
             db_path = memory / "translations.db"
-            if _normal_file(old_database) and not (db_path.exists() or db_path.is_symlink()):
-                _snapshot_database(old_database, db_path)
+            if (_normal_file(old_database)
+                    and not (db_path.exists() or db_path.is_symlink() or _is_junction(db_path))):
+                try:
+                    _snapshot_database(old_database, db_path)
+                except PermissionError as error:
+                    raise OSError(_WRITABLE_FOLDER) from error
             _migrate_originals(old_originals, memory / "originals")
-            marker.touch(exist_ok=False)
+            try:
+                marker.touch(exist_ok=False)
+            except PermissionError as error:
+                raise OSError(_WRITABLE_FOLDER) from error
     except TimeoutError:
         raise
-    except PermissionError as error:
-        raise OSError(_WRITABLE_FOLDER) from error
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except OSError as error:
+        if str(error) == _WRITABLE_FOLDER:
+            raise
+        raise ValueError(f"无法迁移旧版程序数据：{error}") from error
+    except (ValueError, sqlite3.Error) as error:
         raise ValueError(f"无法迁移旧版程序数据：{error}") from error
 
 
@@ -249,7 +374,7 @@ def load_settings():
     if not path.exists():
         return {}
     try:
-        settings = json.loads(path.read_text(encoding="utf-8"))
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(settings, dict):
             raise ValueError("配置格式不正确。")
         return _credentials(settings, True)
@@ -259,8 +384,16 @@ def load_settings():
 
 def save_settings(settings):
     _prepare_data()
+    path = DATA / "config.json"
+    previous = {}
     try:
-        _write_json(DATA / "config.json", _credentials(settings, False))
+        stored = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(stored, dict):
+            previous = stored
+    except (OSError, ValueError):
+        pass
+    try:
+        _write_json(path, _credentials(_merge_protected(settings, previous), False))
     except PermissionError as error:
         raise OSError(_WRITABLE_FOLDER) from error
 
@@ -278,7 +411,7 @@ def _check(entry, text):
 
 
 def _translation_batches(scanned, pending, config, *, review=False):
-    limit = max(1, min(100, int(config.get("batch_size", 12))))
+    limit = max(1, min(200 if review else 100, int(config.get("batch_size", 12))))
     depth = max(0, min(30, int(config.get("context_depth", 4)))) if config.get("mode") == "context" else 0
     batch, contexts, references = [], [], set()
     size = context_size = 0
@@ -307,8 +440,15 @@ def _translation_batches(scanned, pending, config, *, review=False):
 def _review_batches(scanned, pending, config):
     by_segment = config.get("review_scope") == "segment"
     groups = game.review_groups(scanned, pending) if by_segment else (pending,)
-    tuning = dict(config, mode="context", batch_context=[],
-                  batch_size=100 if by_segment else 1,
+    if by_segment:
+        try:
+            review_batch_size = int(config.get("review_batch_size", 100))
+        except (TypeError, ValueError):
+            review_batch_size = 100
+        batch_size = max(1, min(200, review_batch_size))
+    else:
+        batch_size = 1
+    tuning = dict(config, mode="context", batch_context=[], batch_size=batch_size,
                   context_depth=config.get("review_context_depth", 12))
     for group in groups:
         yield from _translation_batches(scanned, group, tuning, review=True)
@@ -395,9 +535,6 @@ class Project:
         distinct_keys = Counter(x["key"] for x in self.entries)
         with self._database() as db:
             self.review_remaining = self._review_count(db)
-            self.unfinished_ids = {row[0] for row in db.execute(
-                "SELECT id FROM pending WHERE lang=? AND version=?", (target, self.scan.fingerprint)
-            ) if row[0] in self.by_id}
             rows = db.execute("SELECT id, source, hint, translation, locked FROM memory "
                               "WHERE lang=? ORDER BY rowid DESC", (target,))
             hints = defaultdict(set)
@@ -407,6 +544,15 @@ class Project:
                     entry.update(translation=text, locked=bool(locked))
                 elif hint:
                     hints[hint].add(text)
+            pending = {row[0] for row in db.execute(
+                "SELECT id FROM pending WHERE lang=? AND version=?", (target, self.scan.fingerprint)
+            )}
+            active_pending = {key for key in pending if key in self.by_id and not self.by_id[key]["locked"]}
+            stale_pending = pending - active_pending
+            if stale_pending:
+                db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
+                               ((target, self.scan.fingerprint, key) for key in stale_pending))
+            self.unfinished_ids = active_pending
         for entry in self.entries:
             candidates = hints.get(entry["key"])
             if (not entry["translation"] and distinct_keys[entry["key"]] == 1
@@ -423,15 +569,18 @@ class Project:
         except sqlite3.OperationalError as error:
             raise ValueError(f"无法打开译文库：{error}") from error
         with closing(connection) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS memory (
-                lang TEXT, id TEXT, source TEXT, hint TEXT, translation TEXT, locked INTEGER,
-                PRIMARY KEY(lang,id))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS pending (
-                lang TEXT, version TEXT, id TEXT, PRIMARY KEY(lang,version,id))""")
-            db.execute("""CREATE TABLE IF NOT EXISTS reviews (
-                lang TEXT, version TEXT, id TEXT, baseline TEXT, status TEXT,
-                proposed TEXT DEFAULT '', reason TEXT DEFAULT '', context_count INTEGER DEFAULT 0,
-                PRIMARY KEY(lang,version,id))""")
+            try:
+                db.execute("""CREATE TABLE IF NOT EXISTS memory (
+                    lang TEXT, id TEXT, source TEXT, hint TEXT, translation TEXT, locked INTEGER,
+                    PRIMARY KEY(lang,id))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS pending (
+                    lang TEXT, version TEXT, id TEXT, PRIMARY KEY(lang,version,id))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS reviews (
+                    lang TEXT, version TEXT, id TEXT, baseline TEXT, status TEXT,
+                    proposed TEXT DEFAULT '', reason TEXT DEFAULT '', context_count INTEGER DEFAULT 0,
+                    PRIMARY KEY(lang,version,id))""")
+            except sqlite3.OperationalError as error:
+                raise ValueError(f"无法打开译文库：{error}") from error
             yield db
 
     @property
@@ -444,6 +593,7 @@ class Project:
 
     def _commit(self, updates, *, manual=False):
         accepted = []
+        skipped = []
         with self._database() as db:
             for key, text, locked in updates:
                 entry = self.by_id[key]
@@ -457,13 +607,20 @@ class Project:
                         locked=excluded.locked WHERE memory.locked=0 OR ?""",
                         (self.target, key, entry["source"], entry["key"], text, int(locked), manual))
                     if not cursor.rowcount:
+                        if not manual:
+                            skipped.append(key)
                         continue
                 accepted.append((entry, text, locked))
             db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
                            ((self.target, self.scan.fingerprint, x["id"]) for x, _, _ in accepted))
+            if skipped:
+                db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
+                               ((self.target, self.scan.fingerprint, key) for key in skipped))
         for entry, text, locked in accepted:
             entry.update(translation=text, locked=bool(locked))
             self.unfinished_ids.discard(entry["id"])
+        for key in skipped:
+            self.unfinished_ids.discard(key)
         return len(accepted)
 
     def edit(self, id, translation, locked):
@@ -497,6 +654,12 @@ class Project:
         pending = [x for x in self.entries if x["id"] in only and not x["locked"]
                    and (force or not x["translation"])]
         if not pending:
+            locked_ids = {x["id"] for x in self.entries if x["id"] in only and x["locked"]}
+            if locked_ids:
+                with self._database() as db:
+                    db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
+                                   ((self.target, self.scan.fingerprint, key) for key in locked_ids))
+                self.unfinished_ids.difference_update(locked_ids)
             return "没有需要翻译的条目。"
         if force:
             with self._database() as db:

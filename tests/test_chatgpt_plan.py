@@ -1,13 +1,17 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import errno
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import sleep, time
+from time import monotonic, sleep, time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -218,6 +222,148 @@ class ChatGPTPlanTests(unittest.TestCase):
                 engine.translate([{"id": "1", "source": "Exhibit"}], "zh-CN", dict(self.config, retries=2), self.cancel)
             self.assertNotIn("private remote details", str(captured.exception))
             self.assertEqual(remote.call_count, 1)
+
+    def test_sse_nested_error_event_keeps_plan_error_code(self):
+        def sse(*events):
+            result = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\r\n\r\n" for event in events))
+            result.headers = {"x-request-id": "req_1234567890"}
+            return result
+
+        nested = {"type": "error", "error": {"type": "error", "code": plan._PLAN_LIMIT,
+                                             "message": "private remote details"}}
+        with self.assertRaises(plan.PlanError) as captured:
+            plan._read_sse(sse(nested), self.cancel)
+        self.assertEqual(captured.exception.code, plan._PLAN_LIMIT)
+        self.assertNotIn("private remote details", str(captured.exception))
+        self._save(self._record())
+        with patch.object(plan, "_remote", side_effect=lambda *a, **kw: plan._read_sse(sse(nested), self.cancel)) as remote:
+            with self.assertRaises(engine.SubscriptionQuotaError):
+                engine.translate([{"id": "1", "source": "Exhibit"}], "zh-CN", dict(self.config, retries=2), self.cancel)
+            self.assertEqual(remote.call_count, 1)
+
+    def test_atomic_replace_retries_permission_errors(self):
+        path = self.folder / "value.bin"
+        path.write_bytes(b"old")
+        original_replace = plan.os.replace
+        attempts = []
+
+        def flaky_replace(source, destination):
+            attempts.append((source, destination))
+            if len(attempts) < 3:
+                raise PermissionError("busy")
+            original_replace(source, destination)
+
+        with patch.object(plan.os, "replace", side_effect=flaky_replace), patch.object(plan, "sleep") as sleep_mock:
+            plan._atomic(path, b"new")
+        self.assertEqual(path.read_bytes(), b"new")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.02, 0.04])
+
+    def test_read_only_account_queries_do_not_create_session_directory(self):
+        directory = self.folder / "chatgpt-session"
+        config = dict(self.config, subscription_dir=str(directory))
+        self.assertEqual(plan.account(config), {"name": "", "state": "signed_out"})
+        self.assertEqual(plan.accounts(config), [])
+        self.assertFalse(directory.exists())
+        directory.mkdir()
+        self.assertEqual(plan.account(config), {"name": "", "state": "signed_out"})
+        self.assertEqual(plan.accounts(config), [])
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_account_reads_are_locked(self):
+        self._save(self._record())
+        calls = []
+        original = plan._locked
+
+        @contextmanager
+        def recording_lock(directory, cancel, *, timeout=25):
+            calls.append((directory, cancel, timeout))
+            with original(directory, cancel, timeout=timeout):
+                yield
+
+        with patch.object(plan, "_locked", recording_lock):
+            self.assertEqual(plan.account(self.config)["state"], "connected")
+            self.assertEqual(len(plan.accounts(self.config)), 1)
+        self.assertEqual([item[0] for item in calls], [self.folder, self.folder])
+        self.assertTrue(all(isinstance(item[1], Event) for item in calls))
+        self.assertTrue(all(0 < item[2] <= 0.3 for item in calls))
+
+    def test_account_reads_fall_back_to_atomic_snapshot_when_lock_is_busy(self):
+        self._save(self._record())
+        with plan._locked(self.folder, self.cancel):
+            start = monotonic()
+            self.assertEqual(plan.account(self.config), {"name": "Example User", "state": "connected"})
+            self.assertEqual(plan.accounts(self.config), [{
+                "client_id": "oaiapp_demo", "name": "Example User", "state": "connected", "active": True,
+            }])
+            elapsed = monotonic() - start
+        self.assertLess(elapsed, 2)
+
+    def test_locked_does_not_prewrite_and_rejects_non_lock_errors_immediately(self):
+        with plan._locked(self.folder, self.cancel):
+            pass
+        self.assertEqual((self.folder / "session.lock").read_bytes(), b"")
+        with patch.object(plan.msvcrt, "locking", side_effect=OSError(errno.EBADF, "bad descriptor")):
+            start = monotonic()
+            with self.assertRaisesRegex(plan.PlanError, "无法访问"):
+                with plan._locked(self.folder, self.cancel):
+                    pass
+            self.assertLess(monotonic() - start, 0.5)
+
+    def test_locked_retries_lock_conflicts(self):
+        real_locking = plan.msvcrt.locking
+        attempts = []
+
+        def flaky_locking(file_descriptor, mode, count):
+            attempts.append(mode)
+            if len(attempts) == 1:
+                raise OSError(errno.EACCES, "locked")
+            return real_locking(file_descriptor, mode, count)
+
+        with patch.object(plan.msvcrt, "locking", side_effect=flaky_locking):
+            with plan._locked(self.folder, self.cancel):
+                pass
+        self.assertEqual(attempts, [plan.msvcrt.LK_NBLCK, plan.msvcrt.LK_NBLCK, plan.msvcrt.LK_UNLCK])
+
+    def test_corrupt_store_can_sign_out_and_sign_in_rebuilds_it(self):
+        corrupt = b"corrupted encrypted data"
+        (self.folder / "accounts.bin").write_bytes(corrupt)
+        self.assertEqual(plan.sign_out(self.config), "已退出 ChatGPT 登录。")
+        self.assertEqual(plan._load(self.folder), {"active": "", "accounts": {}})
+        self.assertEqual((self.folder / "accounts.bin.corrupt").read_bytes(), corrupt)
+
+        (self.folder / "accounts.bin").write_bytes(b"corrupted encrypted data again")
+        login = ({"code": "one-use-test-code", "client_id": "oaiapp_demo"}, "verifier", "nonce",
+                 "http://127.0.0.1:1/auth/callback")
+        token_data = {"id_token": "test-id-token", "access_token": "test-access-value",
+                      "refresh_token": "test-refresh-value", "token_type": "Bearer",
+                      "scope": plan.SCOPE, "expires_in": 3600}
+        with patch.object(plan, "_login_attempt", return_value=login), \
+                patch.object(plan, "_remote", return_value=token_data), \
+                patch.object(plan, "_identity", return_value={"sub": "example-identity", "name": "Example User"}):
+            self.assertEqual(plan.sign_in(self.config, self.cancel), "Example User")
+        self.assertEqual((self.folder / "accounts.bin.corrupt").read_bytes(), corrupt)
+        self.assertEqual(plan.account(self.config), {"name": "Example User", "state": "connected"})
+        with patch.object(plan, "_load", side_effect=plan.PlanError("无法访问 Windows 中的 ChatGPT 登录记录。")):
+            with self.assertRaisesRegex(plan.PlanError, "无法访问"):
+                plan.sign_out(self.config)
+
+    def test_callback_server_security_flags_and_response_order(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                pass
+
+        server = plan._CallbackServer(("127.0.0.1", 0), Handler)
+        try:
+            self.assertFalse(server.allow_reuse_address)
+            self.assertTrue(server.daemon_threads)
+            self.assertFalse(server.block_on_close)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.assertNotEqual(server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE), 0)
+        finally:
+            server.server_close()
+        source = Path(plan.__file__).read_text(encoding="utf-8")
+        self.assertLess(source.index("self.wfile.flush()"), source.index("received.put_nowait(payload)"))
 
 
 if __name__ == "__main__":

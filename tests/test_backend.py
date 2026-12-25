@@ -1,5 +1,6 @@
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -397,6 +398,24 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(project.unfinished_ids, {"b"})
         self.assertEqual(project.review_suggestions(), [])
 
+    def test_database_schema_lock_error_uses_localized_message(self):
+        class LockedDatabase:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, *args):
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                pass
+
+        with patch.object(backend.sqlite3, "connect", return_value=LockedDatabase()):
+            with self.assertRaisesRegex(ValueError, "^无法打开译文库：database is locked$"):
+                self.project()
+
     def test_credentials_roundtrip_uses_actual_windows_protection(self):
         keep = "test-secret-for-dpapi-only"
         discard = "unsaved-key-for-test-only"
@@ -523,6 +542,291 @@ class BackendTests(unittest.TestCase):
         with patch.object(Path, "mkdir", side_effect=PermissionError):
             with self.assertRaisesRegex(OSError, "有写入权限的文件夹"):
                 backend._migrate_legacy(legacy)
+
+    def test_write_json_retries_permission_errors(self):
+        path = self.workspace / "data" / "value.json"
+        original_replace = backend.os.replace
+        attempts = []
+
+        def flaky_replace(source, destination):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise PermissionError("busy")
+            original_replace(source, destination)
+
+        with patch.object(backend.os, "replace", side_effect=flaky_replace), \
+                patch.object(backend.time, "sleep") as sleep_mock:
+            backend._write_json(path, {"ok": True})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"ok": True})
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.02, 0.04])
+
+    def test_decrypt_failure_preserves_ciphertext_and_hides_internal_marker(self):
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": "test-secret-preserve"})
+        raw = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        protected = raw["protected_key"]
+        with patch.object(backend, "_protect", side_effect=OSError("cannot decrypt")):
+            loaded = backend.load_settings()
+        self.assertEqual(loaded["api_key"], "")
+        self.assertTrue(loaded["key_decrypt_failed"])
+        self.assertEqual(loaded["protected_key"], protected)
+
+        backend.save_settings(loaded)
+        saved = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["protected_key"], protected)
+        self.assertNotIn("key_decrypt_failed", saved)
+
+        loaded["api_key"] = "replacement-secret"
+        backend.save_settings(loaded)
+        replaced = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertNotEqual(replaced["protected_key"], protected)
+        self.assertNotIn("key_decrypt_failed", replaced)
+        self.assertEqual(backend.load_settings()["api_key"], "replacement-secret")
+
+        backend.save_settings({"provider": "OpenAI", "remember": False})
+        cleared = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("protected_key", cleared)
+
+    def test_remembered_key_clears_when_empty_without_decrypt_failure(self):
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": "test-secret-clear"})
+        raw = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertIn("protected_key", raw)
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": ""})
+        cleared = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("protected_key", cleared)
+        self.assertEqual(backend.load_settings().get("api_key", ""), "")
+
+    def test_protected_key_is_not_reused_across_providers(self):
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": "test-secret-openai"})
+        backend.save_settings({"provider": "DeepSeek", "remember": True, "api_key": "",
+                               "key_decrypt_failed": True})
+        switched = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(switched["provider"], "DeepSeek")
+        self.assertNotIn("protected_key", switched)
+
+    def test_protected_key_incoming_is_dropped_when_provider_changes(self):
+        backend.save_settings({"provider": "OpenAI", "remember": True,
+                               "api_key": "test-secret-provider-change"})
+        protected = json.loads((self.data / "config.json").read_text(encoding="utf-8"))["protected_key"]
+        with patch.object(backend, "_protect", side_effect=OSError("cannot decrypt")):
+            loaded = backend.load_settings()
+        self.assertTrue(loaded["key_decrypt_failed"])
+        self.assertEqual(loaded["protected_key"], protected)
+        self.assertEqual(loaded["provider"], "OpenAI")
+
+        backend.save_settings(dict(loaded, provider="DeepSeek", remember=True))
+        switched = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(switched["provider"], "DeepSeek")
+        self.assertNotIn("protected_key", switched)
+
+    def test_failed_decryption_with_same_provider_preserves_protected_key(self):
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": "test-secret-preserve-fallback"})
+        protected = json.loads((self.data / "config.json").read_text(encoding="utf-8"))["protected_key"]
+        backend.save_settings({"provider": "OpenAI", "remember": True, "api_key": "",
+                               "key_decrypt_failed": True})
+        preserved = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(preserved["protected_key"], protected)
+
+    def test_migrate_originals_preserves_non_permission_write_errors(self):
+        old = self.workspace / "migration-originals" / "old"
+        game_folder = old / ("a" * 20)
+        version = game_folder / ("b" * 64)
+        archive = version / "resources" / "app.asar"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"original archive")
+        new = self.workspace / "migration-originals" / "new"
+        failure = OSError(errno.ENOSPC, "No space left on device")
+        real_open = Path.open
+
+        class FailingWriter:
+            def write(self, data):
+                raise failure
+
+            def close(self):
+                pass
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            if mode == "wb":
+                return FailingWriter()
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(backend.Path, "open", fake_open):
+            with self.assertRaises(OSError) as raised:
+                backend._migrate_originals(old, new)
+        self.assertIs(raised.exception, failure)
+        self.assertNotEqual(str(raised.exception), backend._WRITABLE_FOLDER)
+
+    def test_invalid_protected_key_types_do_not_cause_type_error(self):
+        self.data.mkdir(parents=True, exist_ok=True)
+        for value in (123, "not-valid-base64-or-cipher"):
+            with self.subTest(value=value):
+                (self.data / "config.json").write_text(
+                    json.dumps({"provider": "OpenAI", "remember": True, "protected_key": value}),
+                    encoding="utf-8",
+                )
+                loaded = backend.load_settings()
+                self.assertEqual(loaded["api_key"], "")
+                self.assertTrue(loaded["key_decrypt_failed"])
+                self.assertEqual(loaded["protected_key"], value)
+                backend.save_settings(loaded)
+                saved = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["protected_key"], value)
+                self.assertNotIn("key_decrypt_failed", saved)
+
+    def test_config_and_migrated_legacy_settings_accept_utf8_bom(self):
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "config.json").write_bytes(
+            b"\xef\xbb\xbf" + json.dumps({"selection": "bom"}, ensure_ascii=False).encode("utf-8")
+        )
+        self.assertEqual(backend.load_settings(), {"selection": "bom"})
+        legacy = self.workspace / "legacy-bom"
+        legacy.mkdir()
+        (legacy / "settings.json").write_bytes(
+            b"\xef\xbb\xbf" + json.dumps({"selection": "legacy"}, ensure_ascii=False).encode("utf-8")
+        )
+        (self.data / "config.json").unlink()
+        backend._migrate_legacy(legacy)
+        self.assertEqual(backend.load_settings(), {"selection": "legacy"})
+
+    def test_corrupt_legacy_settings_are_skipped_without_blocking_migration(self):
+        legacy = self.workspace / "legacy-corrupt"
+        legacy.mkdir()
+        (legacy / "settings.json").write_text("{broken json", encoding="utf-8")
+        with closing(sqlite3.connect(legacy / "translations.db")) as db, db:
+            db.execute("""CREATE TABLE memory (lang TEXT, id TEXT, source TEXT, hint TEXT,
+                translation TEXT, locked INTEGER, PRIMARY KEY(lang,id))""")
+            db.execute("INSERT INTO memory VALUES (?,?,?,?,?,?)",
+                       ("zh-CN", "a", "Evidence", "ui.a", "证物", 0))
+        backend._migrate_legacy(legacy)
+        self.assertTrue((backend.memory_dir() / ".legacy-migrated-v1").is_file())
+        self.assertFalse((self.data / "config.json").exists())
+        self.assertTrue((backend.memory_dir() / "translations.db").is_file())
+        self.assertEqual(backend.load_settings(), {})
+
+    def test_legacy_read_permission_error_is_not_reported_as_portable_folder(self):
+        legacy = self.workspace / "legacy-permission"
+        legacy.mkdir()
+        (legacy / "settings.json").write_text("{}", encoding="utf-8")
+        with patch.object(Path, "read_text", side_effect=PermissionError("legacy read denied")):
+            with self.assertRaises(ValueError) as raised:
+                backend._migrate_legacy(legacy)
+        self.assertIn("无法迁移", str(raised.exception))
+        self.assertNotIn("有写入权限的文件夹", str(raised.exception))
+
+    def test_migration_checks_junctions_before_overwriting_targets(self):
+        legacy = self.workspace / "legacy-junction"
+        legacy.mkdir()
+        (legacy / "settings.json").write_text(json.dumps({"selection": "old"}), encoding="utf-8")
+        target = self.data / "config.json"
+        with patch.object(backend, "_is_junction", side_effect=lambda path: path == target):
+            backend._migrate_legacy(legacy)
+        self.assertFalse(target.exists())
+
+    def test_pending_rows_for_locked_entries_are_cleared(self):
+        project = self.project()
+        project.edit("a", "锁定证书 {0}", True)
+        fingerprint = project.scan.fingerprint
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db, db:
+            db.execute("INSERT INTO pending VALUES (?,?,?)", ("zh-CN", fingerprint, "a"))
+        project.unfinished_ids.add("a")
+        self.assertEqual(project._commit([("a", "新证书 {0}", False)]), 0)
+        self.assertEqual(project.unfinished_ids, set())
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+
+    def test_reopen_cleans_stale_and_locked_pending_entries(self):
+        project = self.project()
+        project.edit("a", "锁定证书 {0}", True)
+        fingerprint = project.scan.fingerprint
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db, db:
+            db.executemany("INSERT INTO pending VALUES (?,?,?)", [
+                ("zh-CN", fingerprint, "a"),
+                ("zh-CN", fingerprint, "b"),
+                ("zh-CN", fingerprint, "missing"),
+            ])
+        reopened = self.project()
+        self.assertEqual(reopened.unfinished_ids, {"b"})
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT id FROM pending")}, {"b"})
+
+    def test_translate_with_only_locked_ids_clears_their_pending_rows(self):
+        project = self.project()
+        project.edit("a", "锁定证书 {0}", True)
+        fingerprint = project.scan.fingerprint
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db, db:
+            db.execute("INSERT INTO pending VALUES (?,?,?)", ("zh-CN", fingerprint, "a"))
+        project.unfinished_ids.add("a")
+        with patch.object(backend.engine, "translate") as translate:
+            result = project.translate({"only_ids": ["a"]}, False, Event(), lambda *_: None)
+        translate.assert_not_called()
+        self.assertIn("没有需要翻译的条目", result)
+        self.assertEqual(project.unfinished_ids, set())
+        with closing(sqlite3.connect(backend.memory_dir() / "translations.db")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+
+    def test_detect_game_finds_both_game_folder_names(self):
+        for name in backend.GAME_NAMES:
+            with self.subTest(name=name):
+                root = self.workspace / ("steam-" + name.replace(" ", "_"))
+                archive = root / "steamapps" / "common" / name / "resources" / "app.asar"
+                archive.parent.mkdir(parents=True)
+                archive.write_bytes(b"x")
+
+                @contextmanager
+                def fake_open(*args, **kwargs):
+                    yield object()
+
+                with patch.dict(backend.os.environ, {
+                            "ProgramFiles(x86)": str(self.workspace / "missing-program-files-x86"),
+                            "ProgramFiles": str(self.workspace / "missing-program-files"),
+                        }), \
+                        patch.object(backend.winreg, "OpenKey", side_effect=fake_open), \
+                        patch.object(backend.winreg, "QueryValueEx", return_value=(str(root), None)):
+                    self.assertEqual(backend.detect_game(), str(archive.parents[1]))
+
+    def test_review_batch_size_is_configurable_clamped_and_single_remains_one(self):
+        pending = [{"id": f"id{index}", "key": f"key{index}", "source": "Line", "context": "Court",
+                    "translation": "旧译"} for index in range(205)]
+        batches = list(backend._review_batches(None, pending, {
+            "review_scope": "segment", "review_context_depth": 0, "review_batch_size": 500,
+        }))
+        self.assertEqual([len(batch) for batch, _ in batches], [200, 5])
+        batches = list(backend._review_batches(None, pending[:3], {
+            "review_scope": "segment", "review_context_depth": 0, "review_batch_size": 0,
+        }))
+        self.assertEqual([len(batch) for batch, _ in batches], [1, 1, 1])
+        batches = list(backend._review_batches(None, pending[:3], {
+            "review_scope": "single", "review_context_depth": 0, "review_batch_size": 50,
+        }))
+        self.assertEqual([len(batch) for batch, _ in batches], [1, 1, 1])
+
+    def test_release_packages_notices_and_cleanup_stay_aligned(self):
+        root = SRC.parent
+        spec = importlib.util.spec_from_file_location("prepare_release_under_test", root / "prepare_release.py")
+        release = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "path", [str(root), *sys.path]):
+            spec.loader.exec_module(release)
+        requirements = {
+            line.split("==")[0].split("[")[0].strip()
+            for line in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        self.assertTrue(requirements <= set(release.PACKAGES))
+        notices_text = (root / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8").lower()
+        for component in ("cffi", "pycparser", "pyinstaller", "pyside6", "shiboken", "tree-sitter", "pyjwt", "cryptography"):
+            self.assertIn(component, notices_text)
+        self.assertIn("'build/notices:notices'", (root / "build.ps1").read_text(encoding="utf-8"))
+
+        build = self.workspace / "build"
+        notices = build / "notices"
+        notices.mkdir(parents=True)
+        (notices / "stale.txt").write_text("old", encoding="utf-8")
+        with patch.object(release, "BUILD", build), \
+                patch.object(release, "distribution", return_value=SimpleNamespace(files=[])):
+            release.write_notices()
+        self.assertFalse((notices / "stale.txt").exists())
+        self.assertTrue((notices / "LICENSE").is_file())
+        self.assertTrue((notices / "THIRD_PARTY_NOTICES.md").is_file())
 
 
 if __name__ == "__main__":

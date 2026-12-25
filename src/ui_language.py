@@ -72,6 +72,8 @@ HELP = {
                    "Choose a preset and select Use preset to replace the translation prompt. You can edit the resulting prompt."),
     "复核范围": ("逐条复核每次只检查一个目标。按段复核一次检查同一段落或界面的多个目标。两者都可使用相邻原文。",
                  "Individual review checks one target per request. Segment review checks multiple targets from the same section or screen. Both can include nearby source text."),
+    "复核每批条数": ("按段复核时，一次请求最多包含多少条待复核译文。模型输出过长或响应不完整时，可以调小这个值。逐条复核始终每次只检查一条。",
+                     "Maximum number of translations included in one segment review request. Lower this value when the model response is cut off or incomplete. Individual review always checks one translation per request."),
     "复核提示词": ("单独指定复核要检查的内容，例如证词是否忠于原文、称谓是否一致。提示词不影响翻译策略。",
                    "Instruct review to check details such as fidelity to testimony or consistency of titles. This prompt applies to review."),
     "术语表": ("每行写一个原词 = 译法。语言模型翻译或复核时可参考这些约定，以统一人物、地名和法庭用语。",
@@ -152,6 +154,7 @@ ENGLISH = {
     "重译所选的 {count:,} 条未锁定文本？已有译文可能被替换，并产生服务费用。": "Retranslate {count:,} selected unlocked entries? Existing translations may be replaced, and your provider may charge you.",
     "复核设置": "Review settings", "复核会生成建议供确认。混合模式使用润色模型，其他模式使用当前的语言模型。": "Review generates suggestions for you to confirm. Hybrid mode uses the review model. Other modes use the current language model.",
     "复核范围": "Review scope", "逐条复核": "Review individually", "按段复核": "Review by segment",
+    "复核每批条数": "Entries per review batch",
     "每次请求复核一条译文，并附上指定范围内的前后原文。": "Each request reviews one translation and includes the source entries before and after it.",
     "每次请求复核同一段落或界面中的多条译文，并附上指定范围内的前后原文。": "Each request reviews several translations from the same segment or screen and includes nearby source entries within the selected range.",
     "同一原文序列前后的条数。0 表示只提供待复核条目及其位置。": "Number of source entries before and after each item in the same sequence. Set to 0 to include only the items under review and their locations.",
@@ -275,6 +278,7 @@ ENGLISH = {
     "任务正在运行": "Task in progress", "当前任务结束后关闭窗口？": "Close the window when the current task ends?", "结束后关闭": "Close when done",
     "{error}\n\n关闭窗口会丢失未保存的设置。": "{error}\n\nClosing the window will discard unsaved settings.", "关闭窗口": "Close window",
     "无法启动翻译工具": "Could not start the translation tool", "已载入游戏文本。": "Game text loaded.",
+    "扫描后项目状态无效。": "The project state is invalid after scanning.",
 }
 
 
