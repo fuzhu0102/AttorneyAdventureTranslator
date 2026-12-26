@@ -16,6 +16,39 @@ class EventTextTests(unittest.TestCase):
         self.assertEqual(sum(x.startswith('Advice recorded') for x in sources),4)
         self.assertNotIn('hidden {0}',sources)
 
+    def test_log_helper_parameters_aliases_and_forwarders(self):
+        data = b'''const log=(message,state,kind)=>{const text=message;state.dayAdvanceLog.push({id:1,date:2,type:kind,message:text})};
+const alias=log;const forward=(state,kind,message)=>alias(message,state,kind);
+const again=(message,state,kind)=>forward(state,kind,message);
+log(`Direct ${caseId}`,state,"event");forward(state,"event",`Forward ${caseId}`);again(`Nested ${caseId}`,state,"event");
+function shadow(log){log(`Private ${caseId}`,state,"event")}
+const unverified=(x,y,z)=>log(x,y,z)+sideEffect();unverified(`Unsafe ${caseId}`,state,"event");
+const mutable=(text,state,kind)=>{let alias=text;alias="changed";state.dayAdvanceLog.push({id:1,date:2,type:kind,message:alias})};mutable(`Mutable ${caseId}`,state,"event");'''
+        found={}; observations=[]
+        event_texts.collect('Main game',game._parse(data,'test').root_node,data,game._walk,game._name,game._literal,game._decode_segment,game._scope,game._record,found,observe=lambda source,slots: observations.append(source))
+        sources={x.source for x in found.values()}
+        for value in ('Direct {0}','Forward {0}','Nested {0}'):
+            self.assertIn(value,sources)
+            self.assertIn(value,observations)
+        for value in ('Private {0}','Unsafe {0}','Mutable {0}'):
+            self.assertNotIn(value,sources)
+
+    def test_writer_rejects_ambiguous_bindings_spreads_and_duplicate_fields(self):
+        data=b'''const log=(kind,msg,state)=>state.dayAdvanceLog.push({id:1,date:2,type:kind,message:msg});
+function outer(log){const alias=log;alias("type",`Shadow ${id}`,state)}
+log(...args,`Spread ${id}`,state);
+const outside=secret;
+const bad=(kind,msg,state)=>state.dayAdvanceLog.push({id:1,date:2,type:kind,message:outside});bad("type",`Outer ${id}`,state);
+const blocked=(kind,msg,state)=>{{const msg="overridden";state.dayAdvanceLog.push({id:1,date:2,type:kind,message:msg})}};blocked("type",`Block ${id}`,state);
+const duplicate=(kind,msg,state)=>state.dayAdvanceLog.push({id:1,date:2,type:kind,message:msg,message:"different"});duplicate("type",`Duplicate ${id}`,state);
+log("type",`Allowed ${id}`,state);'''
+        found={}
+        event_texts.collect('Main game',game._parse(data,'test').root_node,data,game._walk,game._name,game._literal,game._decode_segment,game._scope,game._record,found)
+        sources={x.source for x in found.values()}
+        self.assertIn('Allowed {0}',sources)
+        for value in ('Shadow {0}','Spread {0}','Outer {0}','Block {0}','Duplicate {0}'):
+            self.assertNotIn(value,sources)
+
     @unittest.skipUnless(shutil.which('node'),'Node.js required')
     def test_case_wrappers_and_last_for(self):
         def item(source,key='renderer/Main game/event message'):

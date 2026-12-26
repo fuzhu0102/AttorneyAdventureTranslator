@@ -30,6 +30,16 @@ e.jsxs("p",{children:[e.jsx("span",{children:"Rule:"})," related to ",e.jsx("str
         self.assertNotIn('secretPerson',description)
         self.assertIn('dynamic content omitted',description)
 
+    def test_slot_meanings_only_include_verified_safe_labels(self):
+        rows=collect('''import {j as e} from "./react-vendor-12345678.js";
+e.jsxs("p",{children:[e.jsx("span",{children:"File Review"})," applies to ",e.jsx("strong",{children:secretPerson})," today."]});''')
+        source='{0} applies to {1} today.'
+        self.assertEqual(inline_context.slot_meanings(rows[('p',source)]),
+                         {'{0}':'Inline <span> fixed UI label: "File Review"'})
+        self.assertEqual(inline_context.slot_meanings(set()), {})
+        self.assertEqual(inline_context.slot_meanings({(('span','Rule:'),), (('span','Note:'),)}), {})
+        self.assertEqual(inline_context.slot_meanings({(('span',''),)}), {})
+
     def test_same_skeleton_across_parent_tags_can_be_checked_for_conflict(self):
         rows=collect('''import {j as e} from "./react-vendor-12345678.js";
 e.jsxs("p",{children:[e.jsx("span",{children:"Rule:"})," applies here."]});

@@ -16,6 +16,23 @@ class CareerDisplayTests(unittest.TestCase):
         self.assertEqual(career_display.patch(source, 'Unrelated-test.js'), source)
 
     @unittest.skipUnless(shutil.which('node'), 'Node required')
+    def test_caption_spacing_only_at_verified_site(self):
+        script = r'''const exact=new Map(); const chargeCatalog=[];
+const localization={targetLocale:'zh-CN',careerCaptionRules:['Blorshington州诉{0}']};
+''' + career_display.RENDERER + r'''
+const assert=require('assert');
+const run=v=>careerDisplayProps('div',{'data-aat-career-display':'caption',children:v}).children;
+assert.equal(run('State of Blorshington v. Cameron Lexington'),'Blorshington 州诉 Cameron Lexington');
+assert.equal(run('State of Blorshington v. 王明'),'Blorshington 州诉王明');
+localization.careerCaptionRules=['Blorshington 州诉 {0}'];
+assert.equal(run('State of Blorshington v. Cameron Lexington'),'Blorshington 州诉 Cameron Lexington');
+localization.careerCaptionRules=['Blorshington州诉{0}']; localization.targetLocale='en-US';
+assert.equal(run('State of Blorshington v. Cameron Lexington'),'Blorshington州诉Cameron Lexington');
+assert.equal(run('Unrelated v. Cameron Lexington'),'Unrelated v. Cameron Lexington');
+'''
+        subprocess.run(['node','-e',script],check=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node required')
     def test_display_replay_and_unknowns(self):
         script = r'''
 const exact=new Map([['felony','重罪'],['Teacher','教师'],['State of Blorshington','布洛辛顿州'],['v.','诉']]);

@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,28 @@ import versus_display
 
 @unittest.skipUnless(shutil.which('node'), 'Node.js required')
 class VersusDisplayTests(unittest.TestCase):
+    def test_demand_patch_and_semantic_sources(self):
+        data = b'''const p=a.filter(_=>c.reaches(_));const r=[w.length?`Produced on this demand: ${w.map(_=>_.title).join(", ")}.`:"",k.length?`Already produced: ${k.map(_=>_.title).join(", ")}.`:""].filter(Boolean).join(" ");'''
+        patched=versus_display.patch(data,'VersusApp-abcdefgh.js')
+        self.assertIn(b'__aatDemandLine(w.map(_=>_.title),"produced")',patched)
+        self.assertIn(b'__aatDemandLine(k.map(_=>_.title),"already")',patched)
+        self.assertEqual(versus_display.patch(data,'Other.js'),data)
+        bad=data.replace(b'.reaches(',b'.unrelated(');self.assertEqual(versus_display.patch(bad,'VersusApp-abcdefgh.js'),bad)
+        dest={};versus_display.collect('VersusApp',data,game._record,dest)
+        self.assertIn((versus_display.PRODUCED,('{0}',)),dest);self.assertIn((versus_display.ALREADY,('{0}',)),dest)
+
+    def test_special_verdict_and_demand_boundaries(self):
+        js='const exact=new Map([["Name, First","甲"],["Second","乙"]]);const localization='+json.dumps({'targetLocale':'zh-CN','versusRules':[[versus_display.PRODUCED,'应要求提交：{0}。'],[versus_display.ALREADY,'此前提交：{0}。'],[versus_display.SPECIAL_VERDICT,'特殊裁决：{0}。'],[versus_display.CONJUNCTION,'{0}及{1}']],'versusAggravators':[['Abuse and Trust','滥用信任'],['Force','武力']]},ensure_ascii=False)+';'+versus_display.RENDERER+'''
+const assert=require('assert');
+assert.equal(versusDemandLine(['Name, First','Second'],'produced'),'应要求提交：甲、乙。');
+assert.equal(versusDemandLine(['Name, First'],'already'),'此前提交：甲。');
+assert.equal(versusDemandLine(['Name, First','Unknown'],'produced'),'应要求提交：甲、Unknown。');
+assert.equal(versusSpecialVerdict('The jury will be given special verdict forms on Abuse and Trust and Force.'),'特殊裁决：滥用信任及武力。');
+assert.equal(versusSpecialVerdict('The jury will be given special verdict forms on Abuse and Trust and Unknown.'),'The jury will be given special verdict forms on Abuse and Trust and Unknown.');
+assert.equal(versusSpecialVerdict('The jury heard Abuse and Trust.'),'The jury heard Abuse and Trust.');
+'''
+        subprocess.run(['node','-e',js],check=True)
+
     def test_generated_file_and_joined_values(self):
         def item(source, key, placeholders=()):
             return game._Candidate(source, 'test', key, placeholders, 2, 1)

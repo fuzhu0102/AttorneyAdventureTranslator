@@ -81,3 +81,18 @@ def describe(evidence):
     slots = [f'{{{i}}}: <{tag}>' + (f' static label "{label}"' if label else ' dynamic content omitted')
              for i, (tag, label) in enumerate(layout)]
     return 'Inline slots (static source only): ' + '; '.join(slots) + '.'
+
+
+def slot_meanings(evidence):
+    """Describe only a uniquely verified, safe static label in each inline slot.
+
+    Empty labels include dynamic expressions and literals outside the conservative
+    vocabulary; neither their contents nor an inferred identity are exposed.
+    """
+    if len(evidence) != 1:
+        return {}
+    layout = next(iter(evidence))
+    return {
+        '{' + str(i) + '}': 'Inline <' + tag + '> fixed UI label: "' + label + '"'
+        for i, (tag, label) in enumerate(layout) if label
+    }

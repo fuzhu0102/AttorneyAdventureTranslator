@@ -4,6 +4,10 @@ from copy import deepcopy
 import engine
 import messages
 import prompt_legacy_v017
+import prompt_legacy_v018b1
+import prompt_legacy_v018b3
+import prompt_legacy_v018b7
+import prompt_legacy_v018b20
 
 _KEYS = ('prompt', 'review_prompt', 'glossary')
 _PRESET_SUFFIXES = (
@@ -32,6 +36,9 @@ def normalize(value):
     for zh, en in _PRESET_SUFFIXES:
         builtin = (engine.V016_PROMPT + zh, messages.V016_PROMPT_EN + en,
                    prompt_legacy_v017.DEFAULT_PROMPT + zh, prompt_legacy_v017.DEFAULT_PROMPT_EN + en,
+                   prompt_legacy_v018b1.DEFAULT_PROMPT + zh, prompt_legacy_v018b1.DEFAULT_PROMPT_EN + en,
+                   prompt_legacy_v018b3.DEFAULT_PROMPT + zh, prompt_legacy_v018b3.DEFAULT_PROMPT_EN + en,
+                   prompt_legacy_v018b20.DEFAULT_PROMPT + zh, prompt_legacy_v018b20.DEFAULT_PROMPT_EN + en,
                    engine.DEFAULT_PROMPT + zh, engine.LEGACY_DEFAULT_PROMPT + zh,
                    messages.DEFAULT_PROMPT_EN + en, messages.LEGACY_DEFAULT_PROMPT_EN + en)
         if prompt in builtin:
@@ -41,7 +48,11 @@ def normalize(value):
     if review in (engine.V016_REVIEW_PROMPT,
                                    messages.V016_REVIEW_PROMPT_EN, engine.LEGACY_DEFAULT_REVIEW_PROMPT,
                                    messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN, messages.DEFAULT_REVIEW_PROMPT_EN,
-                                   prompt_legacy_v017.DEFAULT_REVIEW_PROMPT, prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN):
+                                   prompt_legacy_v017.DEFAULT_REVIEW_PROMPT, prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN,
+                                   prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT_EN,
+                                   prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT_EN,
+                                   prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT_EN,
+                                   prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT_EN):
         review = engine.DEFAULT_REVIEW_PROMPT
     return {'prompt': prompt, 'review_prompt': review, 'glossary': _text(value.get('glossary'))}
 

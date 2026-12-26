@@ -75,7 +75,8 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), self.original)
             return SimpleNamespace(path=path, fingerprint=backend._sha(path), version="test", entries=self.entries)
 
-        def build(scan_result, translations, target, output):
+        def build(scan_result, translations, target, output, *, collect_runtime=False, locked_ids=()):
+            self.built_locked = set(locked_ids)
             self.assertEqual(scan_result.path.read_bytes(), self.original)
             Path(output).write_text(json.dumps({"target": target, **translations}, ensure_ascii=False), encoding="utf-8")
             return len(translations)
@@ -94,6 +95,7 @@ class BackendTests(unittest.TestCase):
         project.edit("a", "证物 {0}", True)
         export = self.workspace / "localized.asar"
         self.assertEqual(project.build(export), 1)
+        self.assertEqual(self.built_locked, {'a'})
         self.assertEqual(self.archive.read_bytes(), self.original)
         self.assertEqual(project.install(), 1)
         self.assertEqual(self.archive.read_bytes(), export.read_bytes())

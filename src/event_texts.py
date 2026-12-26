@@ -5,7 +5,7 @@ import re
 MAX_VARIANTS = 32
 
 
-def collect(screen, root, data, walk, name, literal, decode, scope, record, dest):
+def collect(screen, root, data, walk, name, literal, decode, scope, record, dest, *, observe=None):
     if screen not in ('Main game', 'TrialView'):
         return
     nodes = list(walk(root))
@@ -84,7 +84,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
             value = binding(node)
             if value is not None and value.type == 'ternary_expression':
                 return expand(value, depth + 1, seen)
-            return [([None], {})]
+            return [([node], {})]
         if node.type == 'ternary_expression':
             cond = node.child_by_field_name('condition')
             if cond is None:
@@ -107,34 +107,78 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                 result = merge(result, expand(sub.named_children[0], depth + 1, seen))
                 cursor = sub.end_byte
             return merge(result, [([decode(data[cursor:node.end_byte-1])], {})])
-        return [([None], {})]
+        return [([node], {})]
 
     def emit(node, label):
         for parts, _ in expand(node):
             text, tokens = [], []
             for part in parts:
-                if part is None:
+                if not isinstance(part, str):
                     token = '{%d}' % len(tokens); tokens.append(token); text.append(token)
                 else:
                     text.append(part)
             source = ''.join(text).strip()
             if not tokens and not source.strip():
                 continue
+            if tokens and observe:
+                observe(source, [p for p in parts if not isinstance(p, str)])
             record(dest, source, f'{screen} • {label}', f'renderer/{screen}/{label}', tuple(tokens), 2, preserve_existing=True)
 
-    # Recognize a helper only if its own second parameter is written to a
-    # dayAdvanceLog.push event. Calls are resolved lexically, including shadows.
-    log_helpers = set()
+    # Find direct writers by the field bindings, not parameter positions.
+    log_helpers = {}
+    arrows = []
     for declaration in nodes:
         if declaration.type != 'variable_declarator':
             continue
         ident, fn = declaration.child_by_field_name('name'), declaration.child_by_field_name('value')
         if ident is None or ident.type != 'identifier' or fn is None or fn.type != 'arrow_function':
             continue
-        params = fn.child_by_field_name('parameters')
-        if params is None or len(params.named_children) < 2 or any(p.type != 'identifier' for p in params.named_children):
+        params = fn.child_by_field_name('parameters') or fn.child_by_field_name('parameter')
+        param_nodes = list(params.named_children) if params is not None and params.type == 'formal_parameters' else [params] if params is not None else []
+        if not param_nodes or any(p.type != 'identifier' for p in param_nodes):
             continue
-        first, second = (name(p, data) for p in params.named_children[:2])
+        names = [name(p, data) for p in param_nodes]
+        if len(set(names)) != len(names):
+            continue
+        arrows.append((declaration, fn, names))
+        mutated = set()
+        declared_counts = {}
+        for part in walk(fn):
+            if part.type == 'variable_declarator':
+                declared = part.child_by_field_name('name')
+                if declared is not None and declared.type == 'identifier':
+                    key = name(declared, data)
+                    declared_counts[key] = declared_counts.get(key, 0) + 1
+        for part in walk(fn):
+            if part.type in ('assignment_expression', 'augmented_assignment_expression', 'update_expression'):
+                target = part.child_by_field_name('left') or part.child_by_field_name('argument')
+                if target is not None and target.type == 'identifier':
+                    mutated.add(name(target, data))
+
+        def parameter_index(value):
+            seen = set()
+            while value is not None and value.type == 'identifier':
+                ident = name(value, data)
+                if ident in seen or ident in mutated or declared_counts.get(ident, 0) > (0 if ident in names else 1) or ident in writes.get(scope(value).id, ()):
+                    return None
+                seen.add(ident)
+                if ident in names:
+                    return names.index(ident)
+                current = binding(value)
+                if current is None or current.parent is None or current.parent.parent is None:
+                    return None
+                ancestor = current
+                while ancestor is not None and ancestor.id != fn.id:
+                    ancestor = ancestor.parent
+                if ancestor is None:
+                    return None
+                declaration_node = current.parent.parent
+                if declaration_node.type != 'lexical_declaration' or not data[declaration_node.start_byte:declaration_node.end_byte].lstrip().startswith(b'const '):
+                    return None
+                value = current
+            return None
+
+        hits = []
         for call in walk(fn):
             if call.type != 'call_expression':
                 continue
@@ -150,12 +194,18 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
             if name(callee.child_by_field_name('property'), data) != 'push' or target is None or target.type != 'member_expression' or name(target.child_by_field_name('property'), data) != 'dayAdvanceLog':
                 continue
             obj = args.named_children[0]
-            if obj.type != 'object':
+            if obj.type != 'object' or any(p.type != 'pair' for p in obj.named_children):
                 continue
-            fields = {name(p.child_by_field_name('key'), data): p.child_by_field_name('value')
-                      for p in obj.named_children if p.type == 'pair' and p.child_by_field_name('key') is not None}
-            if {'id', 'date', 'type', 'message'} <= fields.keys() and name(fields['type'], data) == first and name(fields['message'], data) == second:
-                log_helpers.add(fn.id)
+            field_names = [name(p.child_by_field_name('key'), data) for p in obj.named_children]
+            if len(field_names) != len(set(field_names)):
+                continue
+            fields = {name(p.child_by_field_name('key'), data): p.child_by_field_name('value') for p in obj.named_children}
+            if {'id', 'date', 'type', 'message'} <= fields.keys():
+                typ, msg = parameter_index(fields['type']), parameter_index(fields['message'])
+                if typ is not None and msg is not None and typ != msg:
+                    hits.append(msg)
+        if len(hits) == 1:
+            log_helpers[fn.id] = hits[0]
 
     other_shadows = {}
     if log_helpers:
@@ -174,10 +224,10 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                     other_shadows.setdefault(scope(candidate).id, set()).update(
                         name(n, data) for n in walk(declared) if n.type == 'identifier')
 
-    def parameter_shadows(call, declaration):
-        current = scope(call)
+    def parameter_shadows(reference, declaration):
+        current = scope(reference)
         declaring_scope = scope(declaration)
-        identifier = name(call.child_by_field_name('function'), data)
+        identifier = name(reference, data)
         while current is not None and current.id != declaring_scope.id:
             if identifier in other_shadows.get(current.id, ()):
                 return True
@@ -192,16 +242,61 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
             current = scope(current.parent) if current.parent is not None else None
         return current is None or identifier in other_shadows.get(declaring_scope.id, ())
 
+    def resolve_writer(call):
+        callee = call.child_by_field_name('function')
+        seen = set()
+        while callee is not None and callee.type == 'identifier' and callee.id not in seen:
+            seen.add(callee.id)
+            value = binding(callee)
+            if value is None or parameter_shadows(callee, value.parent):
+                return None
+            if value.type != 'identifier':
+                return value
+            declaration = value.parent.parent if value.parent is not None else None
+            if declaration is None or declaration.type != 'lexical_declaration' or not data[declaration.start_byte:declaration.end_byte].lstrip().startswith(b'const '):
+                return None
+            callee = value
+        return None
+
+    # A pure arrow whose whole body forwards parameters to a verified writer
+    # may itself be used as a writer. Resolve each hop lexically.
+    for _ in range(8 if screen == 'Main game' and log_helpers else 0):
+        changed = False
+        for declaration, fn, params in arrows:
+            if fn.id in log_helpers:
+                continue
+            body = fn.child_by_field_name('body')
+            if body is None or body.type != 'call_expression':
+                continue
+            callee, args = body.child_by_field_name('function'), body.child_by_field_name('arguments')
+            if callee is None or callee.type != 'identifier' or args is None:
+                continue
+            target = resolve_writer(body)
+            if target is None or target.id not in log_helpers:
+                continue
+            index = log_helpers[target.id]
+            if len(args.named_children) <= index:
+                continue
+            argument = args.named_children[index]
+            if argument.type != 'identifier' or name(argument, data) not in params:
+                continue
+            if any(arg.type != 'identifier' or name(arg, data) not in params for arg in args.named_children):
+                continue
+            log_helpers[fn.id] = params.index(name(argument, data))
+            changed = True
+        if not changed:
+            break
+
     if screen == 'Main game' and log_helpers:
         for call in nodes:
             if call.type != 'call_expression':
                 continue
             callee, args = call.child_by_field_name('function'), call.child_by_field_name('arguments')
-            if callee is None or callee.type != 'identifier' or args is None or len(args.named_children) < 2:
+            if callee is None or callee.type != 'identifier' or args is None:
                 continue
-            fn = binding(callee)
-            if fn is not None and fn.id in log_helpers and not parameter_shadows(call, fn.parent):
-                emit(args.named_children[1], 'event message')
+            fn = resolve_writer(call)
+            if fn is not None and fn.id in log_helpers and len(args.named_children) > log_helpers[fn.id] and not any(arg.type == 'spread_element' for arg in args.named_children):
+                emit(args.named_children[log_helpers[fn.id]], 'event message')
 
     for obj in nodes:
         if obj.type != 'object':

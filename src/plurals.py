@@ -89,23 +89,30 @@ def _expand(parts):
     return variants
 
 
-def template_variants(node, data, literal, decode):
+def template_variants(node, data, literal, decode, *, observe=None):
     """Return (source, placeholders) for simple count branches in a JS template."""
     if node.type != "template_string":
         return []
     parts, cursor = [], node.start_byte + 1
+    slots = []
     for child in node.named_children:
         if child.type != "template_substitution":
             continue
         parts.append(decode(data[cursor:child.start_byte]))
         expr = child.named_children[0] if child.named_child_count == 1 else None
         parts.append(_branch(expr, data, literal))
+        if parts[-1] is None:
+            slots.append(expr)
         cursor = child.end_byte
     parts.append(decode(data[cursor:node.end_byte - 1]))
-    return _expand(parts)
+    variants = _expand(parts)
+    if observe and slots:
+        for source, _ in variants:
+            observe(source, slots)
+    return variants
 
 
-def sequence_variants(items, data, literal):
+def sequence_variants(items, data, literal, *, observe=None):
     """Expand a contiguous React children sequence; callers handle element boundaries."""
     parts = []
     for item in items:
@@ -115,4 +122,9 @@ def sequence_variants(items, data, literal):
         else:
             value = literal(item, data)
             parts.append(value[0] if value is not None and not value[1] else None)
-    return _expand(parts)
+    variants = _expand(parts)
+    if observe and variants:
+        slots = [item for item, part in zip(items, parts) if part is None]
+        for source, _ in variants:
+            observe(source, slots)
+    return variants

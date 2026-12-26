@@ -24,6 +24,9 @@ import charge_patch
 import live_roles
 import glossary_patch
 import plural_suffix
+import field_semantics
+import action_semantics
+import slot_semantics
 
 _BUILD = "release/build"
 _ASSETS = f"{_BUILD}/assets"
@@ -354,6 +357,8 @@ class _Candidate:
     group: tuple | None = None
     position: tuple[int, int] = (0, 0)
     variable_types: tuple[str, ...] = ()
+    # Offsets are local to the same source file, never part of translation IDs.
+    branches: tuple[tuple[int, int], ...] = ()
 
     def entry(self) -> dict:
         result = {
@@ -371,19 +376,21 @@ class _Candidate:
 def _record(dest: dict, source: str, context: str, key: str, expanded: tuple[str, ...],
             priority: int, *, sequence: bool = False, groups: dict | None = None,
             group: tuple | None = None, position: tuple[int, int] = (0, 0),
-            preserve_existing: bool = False) -> None:
-    if not _natural(source, visible=priority >= 2) and not (key == 'renderer/Main game/communication duration' and source == '{0} ({1}h)' and expanded == ('{0}', '{1}')) and not (key == 'renderer/career/visible evidence tag' and re.fullmatch(r'[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+', source)):
+            preserve_existing: bool = False, branches: tuple[tuple[int, int], ...] = ()) -> None:
+    vote_unit = key == 'renderer/TrialView/anticipated jury vote' and source == '{0} G' and expanded == ('{0}',)
+    if not _natural(source, visible=priority >= 2) and not vote_unit and not (key == 'renderer/Main game/communication duration' and source == '{0} ({1}h)' and expanded == ('{0}', '{1}')) and not (key == 'renderer/career/visible evidence tag' and re.fullmatch(r'[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+', source)):
         return
     if expanded:
         if len(expanded) > 8 or _PLACEHOLDER.findall(source) != list(expanded):
             return
         parts = _PLACEHOLDER.split(source)
-        if (key != 'renderer/Main game/communication duration' and not _WORD.search(' '.join(parts))) or any(not part for part in parts[1:-1]):
+        if (not vote_unit and key != 'renderer/Main game/communication duration' and not _WORD.search(' '.join(parts))) or any(not part for part in parts[1:-1]):
             return
         if (key != 'renderer/Main game/communication duration' and not parts[0].strip() and not parts[-1].strip() and not any(len(part.strip()) >= 3 for part in parts[1:-1])):
             return
     mode = 2 if sequence else 1
-    candidate = _Candidate(source, context, key, expanded, -1 if preserve_existing else priority, mode, group, position)
+    candidate = _Candidate(source, context, key, expanded, -1 if preserve_existing else priority, mode, group, position,
+                           branches=branches)
     pair = source, expanded
     if group is not None and groups is not None:
         groups.setdefault(group, {})[position, pair] = candidate
@@ -526,17 +533,22 @@ def _identity(node: Node, data: bytes) -> str:
     return ""
 
 
-def _text_sequences(node: Node, data: bytes, aliases: set[str]) -> Iterator[tuple[str, tuple[str, ...]]]:
+def _text_sequences(node: Node, data: bytes, aliases: set[str], *, observe=None) -> Iterator[tuple[str, tuple[str, ...]]]:
     names: list[str] = []
     pieces: list[str] = []
+    expressions = []
     for item in node.named_children + [None]:
         if item is not None and item.type == "comment":
             continue
         if item is None or any(_jsx_parts(child, data, aliases) for child in _walk(item)):
             if names and len(pieces) > 1:
-                yield "".join(pieces), tuple(names)
+                source = "".join(pieces)
+                if observe:
+                    observe(source, tuple(expressions))
+                yield source, tuple(names)
             pieces.clear()
             names.clear()
+            expressions.clear()
             continue
         literal = _literal(item, data)
         if literal is not None and not literal[1]:
@@ -544,12 +556,14 @@ def _text_sequences(node: Node, data: bytes, aliases: set[str]) -> Iterator[tupl
         else:
             token = "{" + str(len(names)) + "}"
             names.append(token)
+            expressions.append(item)
             pieces.append(token)
 
 
-def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_signatures=None, late_candidates=None) -> list[tuple[int, int, str]]:
-    tree = _parse(data, path)
-    root = tree.root_node
+def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_signatures=None, late_candidates=None,
+                       *, root=None, observe=None) -> list[tuple[int, int, str]]:
+    if root is None:
+        root = _parse(data, path).root_node
     if suffix_signatures is not None:
         for source, slots in plural_suffix.collect(root, data, _walk, _literal).items():
             if source in suffix_signatures and suffix_signatures[source] != slots:
@@ -619,6 +633,32 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
         elif node.type == "pair":
             pairs.append(node)
 
+    icon_components = set()
+    for node in _walk(root):
+        jsx = _jsx_parts(node, data, aliases)
+        if jsx is None:
+            continue
+        tag, obj = jsx
+        if tag.type != 'identifier' or obj.type != 'object':
+            continue
+        fields = {_name(p.child_by_field_name('key'), data): p.child_by_field_name('value')
+                  for p in obj.named_children if p.type == 'pair'}
+        icon = _literal(fields['name'], data) if fields.get('name') is not None else None
+        size = _literal(fields['size'], data) if fields.get('size') is not None else None
+        if (icon and not icon[1] and re.fullmatch(r'[a-z]+(?:-[a-z]+)+', icon[0])
+                and size and not size[1] and size[0] in {'xs', 'sm', 'md', 'lg', 'xl'}):
+            icon_components.add(_name(tag, data))
+
+    def conditional_path(node):
+        path = []
+        while node is not None and node.type not in _SCOPE_TYPES:
+            parent = node.parent
+            if parent is not None and parent.type == 'ternary_expression':
+                if node in (parent.child_by_field_name('consequence'), parent.child_by_field_name('alternative')):
+                    path.append((parent.start_byte, node.start_byte))
+            node = parent
+        return tuple(path)
+
     def collect(node: Node, field: str, where: str, priority: int, anchor: int, group: tuple,
                 depth: int = 0, seen: frozenset[int] = frozenset(), preserve_existing: bool = False) -> None:
         if depth > 9 or node.id in seen:
@@ -626,8 +666,9 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
         next_seen = seen | {node.id}
         literal = _literal(node, data)
         key = f"renderer/{screen}/{where}/{field}"
-        context = f"{screen} • {where} • {field}"
-        site = {"groups": groups, "group": group, "position": (anchor, node.start_byte)}
+        context = f"{screen} • {where} • {'display text' if field == 'children' else field}"
+        site = {"groups": groups, "group": group, "position": (anchor, node.start_byte),
+                "branches": conditional_path(node)}
         if literal is not None:
             _record(dest, literal[0], context, key, literal[1], priority, preserve_existing=preserve_existing, **site)
             if node.type == "template_string":
@@ -652,7 +693,7 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
                         inner = _literal(nested, data)
                         if inner is not None:
                             deferred_variants.append((inner[0], context, key, inner[1], priority, False, site))
-                    for source, placeholders in plurals.template_variants(nested, data, _literal, _decode_segment):
+                    for source, placeholders in plurals.template_variants(nested, data, _literal, _decode_segment, observe=observe):
                         deferred_variants.append((source, context, key, placeholders, priority, False, site))
             return
         candidates = []
@@ -661,14 +702,14 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
         elif node.type in {"array", "parenthesized_expression"}:
             candidates = node.named_children
             if node.type == "array" and field == "children" and priority >= 2:
-                for value, tokens in _text_sequences(node, data, aliases):
+                for value, tokens in _text_sequences(node, data, aliases, observe=observe):
                     _record(dest, value, context, key, tokens, priority, sequence=True, **site)
                 chunk = []
                 for child in node.named_children + [None]:
                     if child is not None and child.type == "comment":
                         continue
                     if child is None or any(_jsx_parts(item, data, aliases) for item in _walk(child)):
-                        for value, tokens in plurals.sequence_variants(chunk, data, _literal):
+                        for value, tokens in plurals.sequence_variants(chunk, data, _literal, observe=observe):
                             deferred_variants.append((value, context, key, tokens, priority, True, site))
                         chunk = []
                     else:
@@ -766,6 +807,35 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
                             context_group(pair, None), preserve_existing=True)
         if field not in _DATA_KEYS:
             continue
+        # Inline style objects and icon component props are implementation
+        # details, not visible business-data labels.
+        if pair.parent is not None and pair.parent.type == 'object':
+            siblings = {_name(prop.child_by_field_name('key'), data): prop.child_by_field_name('value')
+                        for prop in pair.parent.named_children if prop.type == 'pair'}
+            parent = pair.parent.parent
+            if (field == 'display' and {'width', 'height', 'display'} <= siblings.keys()
+                    and (('verticalAlign' in siblings) or (parent is not None and parent.type == 'pair'
+                         and _name(parent.child_by_field_name('key'), data) == 'style'))):
+                continue
+            if field == 'name' and props.get(pair.parent.id) == 'component':
+                icon = _literal(siblings['name'], data) if siblings.get('name') is not None else None
+                size = _literal(siblings['size'], data) if siblings.get('size') is not None else None
+                call = pair.parent.parent.parent if pair.parent.parent is not None else None
+                jsx = _jsx_parts(call, data, aliases) if call is not None else None
+                known_icon = jsx is not None and _name(jsx[0], data) in icon_components
+                name_node = siblings.get('name')
+                if (name_node is not None and name_node.type == 'ternary_expression'
+                        and ((size and not size[1] and size[0] in {'xs', 'sm', 'md', 'lg', 'xl'})
+                             or (known_icon and 'className' in siblings))):
+                    choices = [_literal(name_node.child_by_field_name(branch), data)
+                               for branch in ('consequence', 'alternative')]
+                    if all(choice and not choice[1] and re.fullmatch(r'[a-z]+(?:-[a-z]+)*', choice[0])
+                           for choice in choices) and any('-' in choice[0] for choice in choices):
+                        continue
+                if (icon and not icon[1] and re.fullmatch(r'[a-z]+(?:-[a-z]+)+', icon[0])
+                        and ((size and size[0] in {'xs', 'sm', 'md', 'lg', 'xl'} and not size[1])
+                             or (known_icon and ('className' in siblings or set(siblings) == {'name'})))):
+                    continue
         value = pair.child_by_field_name("value")
         if value is None:
             continue
@@ -805,6 +875,11 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
     for sentence in ui_extra.direct_sentences(root, data, _walk, _literal):
         collect(sentence, "text", "visible sentence", 2, sentence.start_byte,
                 (path, "visible sentence", sentence.start_byte), preserve_existing=True)
+    for labels in ui_extra.status_choices(root, data, _walk, _literal):
+        for node, source in labels:
+            _record(dest, source, f"{screen} • visible status", f"renderer/{screen}/visible status", (), 3,
+                    groups=groups, group=(path, "status scale", labels[0][0].start_byte),
+                    position=(node.start_byte, 0), preserve_existing=True)
 
     # Investigator notes are selected from arrays grouped by case type before
     # being assigned to the returned case file. Follow only this data field.
@@ -920,12 +995,54 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
             if screen == "TutorialManager" and node.parent is not None and node.parent.type == "pair":
                 allowed = _name(node.parent.child_by_field_name("key"), data) == "because"
             if allowed:
-                _record(dest, value, f"{screen} • visible status", f"renderer/{screen}/visible status", tokens, 3,
-                        groups=groups, group=(path, "visible status"), position=(node.start_byte, 0), preserve_existing=True)
+                # A mapped [key, label] array inside an explicit tablist is a
+                # proven set of sibling interface labels. All other occurrences
+                # remain local to their own site.
+                group = (path, "visible status", node.start_byte)
+                context = f"{screen} • visible status"
+                pair_array = node.parent
+                outer = pair_array.parent if pair_array is not None and pair_array.type == 'array' else None
+                member = outer.parent if outer is not None and outer.type == 'array' else None
+                call = member.parent if member is not None and member.type == 'member_expression' else None
+                prop = call.parent if call is not None and call.type == 'call_expression' else None
+                if (pair_array is not None and len(pair_array.named_children) == 2
+                        and pair_array.named_children[1] == node and outer is not None
+                        and member is not None and _name(member.child_by_field_name('property'), data) == 'map'
+                        and call is not None and prop is not None and prop.type == 'pair'
+                        and _name(prop.child_by_field_name('key'), data) == 'children'):
+                    fields = { _name(p.child_by_field_name('key'), data): p.child_by_field_name('value')
+                              for p in prop.parent.named_children if p.type == 'pair' }
+                    role = _literal(fields.get('role'), data) if fields.get('role') is not None else None
+                    label = _literal(fields.get('aria-label'), data) if fields.get('aria-label') is not None else None
+                    if (role == ('tablist', ()) and label and not label[1]
+                            and re.fullmatch(r"[A-Za-z][A-Za-z0-9 '’&-]{1,80}", label[0])):
+                        group = (path, 'tablist', outer.start_byte)
+                        context = f"{screen} • {label[0]} • interface tab"
+                _record(dest, value, context, f"renderer/{screen}/visible status", tokens, 3,
+                        groups=groups, group=group, position=(node.start_byte, 0), preserve_existing=True)
         if screen == "PracticeDashboard" and b'in custody' in data:
             _record(dest, "{0} in custody", f"{screen} • visible status", f"renderer/{screen}/visible status",
                     ("{0}",), 3, preserve_existing=True)
         if screen == "Main game":
+            # Five static section labels are passed through the day-report model.
+            if b'day-report__section-title' in data:
+                for node in _walk(root):
+                    if node.type != 'object':
+                        continue
+                    pairs = { _name(p.child_by_field_name('key'), data): p.child_by_field_name('value')
+                              for p in node.named_children if p.type == 'pair' }
+                    if set(pairs) != {'missed', 'cost', 'progress', 'docket', 'money'}:
+                        continue
+                    labels = [_literal(pairs[k], data) for k in ('missed', 'cost', 'progress', 'docket', 'money')]
+                    if not all(v and not v[1] and 0 < len(v[0]) <= 80 for v in labels):
+                        continue
+                    # The same five keys also index the section styles and internal IDs.
+                    if (not any(' ' in value for value, _ in labels)
+                            or any('__' in value or '--' in value for value, _ in labels)):
+                        continue
+                    for value, tokens in labels:
+                        _record(dest, value, 'Main game • day report section heading',
+                                'renderer/Main game/visible status', tokens, 3, preserve_existing=True)
             _record(dest, "No recovery blocks scheduled.", f"{screen} • visible status", f"renderer/{screen}/visible status",
                     (), 3, preserve_existing=True)
             if b' still unallocated.' in data:
@@ -939,6 +1056,8 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
                 preserve_existing=True, **site)
     import live_extra
     live_extra.collect(screen, data, root, _walk, _literal, _record, dest, path, groups)
+    import classroom_feedback
+    classroom_feedback.collect(screen, data, _record, dest)
     import motion_rulings
     for source, tokens in motion_rulings.candidates(screen, root, data, _walk, _name, _literal, _decode_segment):
         _record(dest, source, f'{screen} • motion ruling', f'renderer/{screen}/motion ruling',
@@ -976,6 +1095,8 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
     witness_explanations.collect(screen, root, data, _walk, _name, _literal, _record, dest)
     import versus_display
     versus_display.collect(screen, data, _record, dest)
+    import trial_votes
+    trial_votes.collect(screen, data, _record, dest)
     import quoted_display
     quoted_display.collect(screen, data, _record, dest)
     import versus_enums
@@ -1102,7 +1223,7 @@ def batch_context(scanned: Scan, entries: list[dict], depth: int) -> list[dict]:
             def neighbors(items, *, before):
                 selected, seen = [], {entry["source"]}
                 for item in items:
-                    if item.source in seen:
+                    if item.source in seen or not field_semantics.allow_reference(scanned._candidates[key], item) or (entry.get('action_context') and not action_semantics.allow_reference(scanned._candidates[key], item)):
                         continue
                     seen.add(item.source)
                     source = item.source
@@ -1115,12 +1236,43 @@ def batch_context(scanned: Scan, entries: list[dict], depth: int) -> list[dict]:
                 return selected
             before = list(reversed(neighbors((group[i] for i in range(offset - 1, -1, -1)), before=True)))
             after = neighbors((group[i] for i in range(offset + 1, len(group))), before=False)
-        related = scanned._context_related.get(key, [])[:depth] if not before and not after else []
+        # A field's own question outranks an arbitrary adjacent option. Keep
+        # the user's total reference budget and the order of remaining lines.
+        refs = scanned._context_related.get(key, [])
+        if entry.get('action_context'):
+            # Reserve verified action references before trimming ordinary neighbors.
+            related = refs[:depth]
+            reserved = {ref['source'] for ref in related}
+            before = [item for item in before if item['source'] not in reserved]
+            after = [item for item in after if item['source'] not in reserved]
+        else:
+            related = [ref for ref in refs
+                       if not any(other["source"] == ref["source"] for other in before + after)][:depth]
+        while len(before) + len(after) + len(related) > 2 * depth:
+            if len(after) >= len(before):
+                after.pop()
+            else:
+                before.pop(0)
         if before or after or related:
             window = {"id": key, "before": before, "after": after}
             if related:
                 window['related'] = related
             result.append(window)
+    return result
+
+
+def _action_reference_sources(static_sources, selected, groups, shared):
+    """Accept a dynamic reference only at one scanned, non-shared site."""
+    result = dict(static_sources)
+    sites = defaultdict(set)
+    for group, items in groups.items():
+        for item in items:
+            if item.expanded:
+                sites[item.source].add((group, item.position))
+    for key, item in selected.items():
+        if (item.expanded and key not in shared and item.source not in static_sources
+                and len(sites.get(item.source, ())) == 1):
+            result[item.source] = item.context
     return result
 
 
@@ -1145,12 +1297,17 @@ def scan(folder: str) -> Scan:
         late_candidates = []
         dynamic_candidates = {}
         dynamic_sources = {}
+        docket_scripts = []
         evidence_tags = set()
         evidence_types = set()
         evidence_type_display = False
         evidence_tag_display = False
         event_candidates = {}
         finance_candidates, finance_labels, indirect_candidates = {}, set(), {}
+        scoped_stat_candidates = {}
+        portal_candidates, relationship_candidates, hearing_candidates = {}, {}, {}
+        import portal_display, relationship_display, hearing_labels
+        import scoped_meaning
         printed_labels = set()
         report_candidates, trial_composite_candidates = {}, {}
         short_display_candidates = {}
@@ -1158,9 +1315,12 @@ def scan(folder: str) -> Scan:
         status_candidates, status_domains = {}, {}
         career_display_candidates = {}
         timeline_planner_titles, timeline_event_titles = set(), set()
+        timeline_examples = {}
         career_local_candidates = {}
+        career_warnings_state = {}
         context_hints = {}
         control_hints = {}
+        field_evidence, slot_evidence, action_evidence = {}, {}, {}
         court_deadline_candidates = {}
         career_schedule_candidates = {}
         career_enum_domains, career_enum_sites = {}, set()
@@ -1171,11 +1331,27 @@ def scan(folder: str) -> Scan:
             if _FACADE in archive.files:
                 raise ValueError("此游戏包已包含翻译。请先还原游戏原文件。")
             version = str(metadata["version"])
+            charge_import = None
+            index_files = [n for n in archive.files if re.fullmatch(r'release/build/assets/index-[\w-]+\.js', n)]
+            if len(index_files) == 1:
+                index_data = archive.read(file, index_files[0])
+                index_root = _parse(index_data, index_files[0]).root_node
+                exports = slot_semantics.charge_formatter_export(index_root, index_data, _walk, _name, _literal)
+                if exports:
+                    charge_import = (index_files[0].rsplit('/', 1)[-1], exports)
             for name in sorted(archive.files):
                 if name.startswith(f"{_ASSETS}/") and name.endswith(".js") and not _VENDOR.match(name.rsplit("/", 1)[-1]):
                     script = archive.read(file, name)
-                    found = _script_candidates(script, name, candidates, groups, suffix_signatures, late_candidates)
                     inline_root = _parse(script, name).root_node
+                    if 'MasterDocumentViewer-' in name:
+                        docket_scripts.append((name, script))
+                    screen = _CHUNK.sub('', name.rsplit('/', 1)[-1])
+                    if screen == 'index':
+                        screen = 'Main game'
+                    observe = slot_semantics.collect(screen, inline_root, script, _walk, _name,
+                                                     _literal, _decode_segment, slot_evidence, charge_import)
+                    found = _script_candidates(script, name, candidates, groups, suffix_signatures, late_candidates,
+                                               root=inline_root, observe=observe)
                     aliases, _ = _jsx_imports(inline_root, script)
                     import context_recovery
                     context_hints.update(context_recovery.collect(name, inline_root, script, aliases, groups,
@@ -1184,19 +1360,22 @@ def scan(folder: str) -> Scan:
                     control_hints.update(control_usage.collect(name, inline_root, script, aliases, groups,
                                                                _name, _jsx_parts))
                     import visible_lookup
-                    screen = _CHUNK.sub('', name.rsplit('/', 1)[-1])
-                    if screen == 'index':
-                        screen = 'Main game'
+                    field_semantics.collect(screen, name, inline_root, script, groups, _walk, _name,
+                                            _literal, field_evidence)
+                    action_semantics.collect(screen, name, inline_root, script, groups, _walk, _name,
+                                             _literal, action_evidence)
                     import career_enums
                     career_enums.collect(screen, inline_root, script, _walk, _name, _literal, career_enum_domains, career_enum_sites)
                     import career_schedule
                     career_schedule.collect(screen, script, _record, career_schedule_candidates)
                     import court_deadline
                     court_deadline.collect(screen, inline_root, script, _walk, _name, _literal, _record, court_deadline_candidates)
+                    import career_warnings
+                    career_warnings.collect(screen, inline_root, script, _walk, _name, _literal, career_warnings_state)
                     import career_local_sources
                     career_local_sources.collect(screen, inline_root, script, _walk, _name, _literal, _scope, _record, career_local_candidates)
                     import venue_intro, argument_templates, event_texts, dynamic_sources as source_domains
-                    event_texts.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, event_candidates)
+                    event_texts.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, event_candidates, observe=observe)
                     import career_display
                     career_display.collect(screen, script, _record, career_display_candidates)
                     if screen in ('Main game', 'CaseWorkspaceView', 'TrialView'):
@@ -1207,26 +1386,46 @@ def scan(folder: str) -> Scan:
                     case_controls.collect(screen, script, _record, case_control_candidates)
                     import short_display
                     short_display.collect(screen, inline_root, script, _walk, _name, _literal, _record, short_display_candidates, dynamic_sources)
-                    import report_display, trial_composites
+                    import report_display, trial_composites, trial_burden_display
+                    trial_burden_display.collect(screen, inline_root, script, _walk, _name, _literal, _record, trial_composite_candidates)
                     report_display.collect(screen, inline_root, script, _walk, _name, _literal, _record, report_candidates)
                     trial_composites.collect(screen, inline_root, script, _walk, _name, _literal, _record, trial_composite_candidates)
                     import printed_evidence
                     printed_labels.update(printed_evidence.candidates(screen, inline_root, script, _walk, _name, _literal))
                     import timeline_event_titles as timeline_titles
-                    planner_titles, event_titles = timeline_titles.collect(screen, script)
+                    planner_titles, event_titles = timeline_titles.collect(screen, script, inline_root, timeline_examples)
+                    import deadline_display, offer_display
+                    deadline_display.collect(screen, script, _record, sentence_candidates)
+                    offer_display.collect(screen, script, _record, sentence_candidates)
                     timeline_planner_titles.update(planner_titles)
                     timeline_event_titles.update(event_titles)
                     import finance_display, indirect_messages
-                    finance_display.collect(screen, inline_root, script, _walk, _name, _literal, _scope, _record, finance_candidates, finance_labels)
-                    indirect_messages.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, indirect_candidates)
+                    finance_display.collect(screen, inline_root, script, _walk, _name, _literal, _scope, _record, finance_candidates, finance_labels, dynamic_sources)
+                    finance_display.collect_stat(screen, script, _record, scoped_stat_candidates)
+                    scoped_meaning.collect_evidence_metric(screen, script, _record, scoped_stat_candidates)
+                    portal_display.collect(screen, script, _record, portal_candidates)
+                    relationship_display.collect(screen, script, _record, relationship_candidates)
+                    hearing_labels.collect(screen, script, _record, hearing_candidates, root=inline_root)
+                    indirect_messages.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, indirect_candidates, observe=observe)
                     source_domains.collect(screen, inline_root, script, _walk, _name, _literal, dynamic_sources)
+                    if screen == 'VersusApp':
+                        import versus_display
+                        dynamic_sources['aggravator'] = versus_display.aggravator_domain(
+                            screen, inline_root, script, _walk, _name, _literal)
+                    import career_enum_display
+                    career_enum_display.collect_roles(screen, inline_root, script, _walk, _name, _literal, dynamic_sources)
+                    import appeal_display
+                    appeal_display.collect(inline_root, script, _walk, _name, _literal, dynamic_sources)
                     import career_evidence_tags
                     evidence_tags.update(career_evidence_tags.candidates(screen, inline_root, script, _walk, _name, _literal))
                     evidence_tag_display |= career_evidence_tags.display_site(screen, script)
                     evidence_types.update(career_evidence_tags.type_candidates(screen, inline_root, script, _walk, _name, _literal))
                     evidence_type_display |= career_evidence_tags.type_display_site(screen, script)
                     import planner_display
-                    domain = planner_display.actions(screen, script)
+                    domain = planner_display.actions(screen, script, inline_root)
+                    import calendar_accessibility
+                    dynamic_sources.setdefault('calendar_planner_labels', set()).update(
+                        calendar_accessibility.planner_labels(screen, inline_root, script, _walk, _name, _literal))
                     if domain:
                         dynamic_sources.setdefault('planner_action', set()).update(domain)
                     venue_intro.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _record, dynamic_candidates)
@@ -1298,6 +1497,8 @@ def scan(folder: str) -> Scan:
                     f"renderer/career/visible enum/{field}", (), 2, preserve_existing=True)
         import planner_display
         planner_display.finalize(candidates, dynamic_sources.get('planner_action', set()), _record)
+        import career_warnings
+        career_warnings.finish(career_warnings_state, _record, career_local_candidates)
         for item in (*career_local_candidates.values(), *court_deadline_candidates.values(), *career_schedule_candidates.values()):
             _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
         for item in career_display_candidates.values():
@@ -1321,6 +1522,9 @@ def scan(folder: str) -> Scan:
         for item in (*report_candidates.values(), *trial_composite_candidates.values()):
             _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
         dynamic_sources['status_domains'] = status_domains
+        import appeal_display
+        for source in sorted(dynamic_sources.get('appeal_category', ())):
+            _record(candidates, source, 'Appeal • legal issue category', appeal_display.CATEGORY_KEY, (), 2, preserve_existing=True)
         for item in status_candidates.values():
             _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
         for item in short_display_candidates.values():
@@ -1333,8 +1537,24 @@ def scan(folder: str) -> Scan:
             raise ValueError("游戏包使用了多个不兼容的界面运行库。")
         import versus_enums
         versus_enums.finalize(candidates)
+        if dynamic_sources.get('prep_witness_site'):
+            dynamic_sources.setdefault('prep_witness_role', set()).add('witness')
+            for source in sorted(dynamic_sources['prep_witness_role']):
+                _record(candidates, source, 'Career • witness prep role', 'renderer/career/witness prep role', (), 2, preserve_existing=True)
+        else:
+            dynamic_sources.pop('prep_witness_role', None)
+        import docket_display
         ordered = sorted(candidates.values(), key=lambda item: (-item.priority, item.context, item.source))
+        if career_warnings_state.get('visible'):
+            ordered.extend(_Candidate(source, 'PracticeDashboard • burnout stage', career_warnings.STAGE_KEY, (), 2, 1) for source in sorted(career_warnings_state.get('stages', ())))
+        docket_labels = {label for name, script in docket_scripts for label in docket_display.labels(script, name)}
+        if docket_labels:
+            ordered.extend(_Candidate(source, 'MasterDocumentViewer • docket hearing type', docket_display.KEY, (), 2, 1) for source in sorted(docket_labels))
+
         entries = [candidate.entry() for candidate in ordered]
+        for entry in entries:
+            if entry['key'] == timeline_titles.KEY and entry['source'] in timeline_examples:
+                entry['event_examples'] = timeline_examples[entry['source']]
         display_slots = defaultdict(set)
         for item in dynamic_candidates.values():
             if item.expanded and len(item.variable_types) == len(item.expanded):
@@ -1350,10 +1570,14 @@ def scan(folder: str) -> Scan:
                 description = inline_context.describe(evidence)
                 if description:
                     entry['context'] += ' • ' + description
+                    entry['slot_meanings'] = inline_context.slot_meanings(evidence)
         selected = {entry["id"]: candidate for entry, candidate in zip(entries, ordered)}
         context_groups = {group: [sites[key] for key in sorted(sites)] for group, sites in groups.items()}
-        import scoped_meaning
         split_labels = scoped_meaning.split(entries, selected, context_groups)
+        split_labels.extend(scoped_stat_candidates.values())
+        split_labels.extend(portal_candidates.values())
+        split_labels.extend(relationship_candidates.values())
+        split_labels.extend(hearing_candidates.values())
         # The original shared ID was stored with the disciplinary screen's key.
         # Keep that ID and its existing sentencing translations, but draw the
         # references for the general fallback from the trial instead.
@@ -1383,29 +1607,67 @@ def scan(folder: str) -> Scan:
         import context_recovery
         kinds, shared = context_recovery.kinds_and_shared(entries, selected, context_groups, context_hints)
         separated = {(item.source, item.expanded) for item in split_labels}
-        scanned_sources = {item.source for item in selected.values() if not item.expanded}
+        scanned_sources = {item.source: item.context for item in selected.values() if not item.expanded}
+        action_sources = _action_reference_sources(scanned_sources, selected, context_groups, shared)
+        charge_severities = charge_patch.severities(charge_catalog)
         related = {}
         for entry in entries:
             key = entry['id']
             candidate = selected[key]
-            if (candidate.source, candidate.expanded) in separated:
+            severity = charge_patch.severity_for_entry(entry, charge_catalog, charge_severities)
+            if severity:
+                entry['charge_severity'] = severity
+            if ((candidate.source, candidate.expanded) in separated
+                    and (candidate.source not in ('Charged', 'Declined')
+                         or candidate.key in (finance_display.CHARGED_KEY, finance_display.DECLINED_KEY))):
                 shared.discard(key)
                 kinds[key] = 'ui' if candidate.group and candidate.group[1] == 'ui' else 'object'
             usage = control_hints.get((candidate.group, candidate.position[1]))
             if usage:
                 entry['control_usage'] = usage
+            if (candidate.key, candidate.source) in {
+                ('renderer/Main game/game data masculine/label', 'Masculine'),
+                ('renderer/Main game/game data feminine/label', 'Feminine'),
+            }:
+                entry['field_role'] = 'Selectable character appearance or body presentation, paired with a separate skin color choice. Both labels describe appearance, not a legal gender field.'
             if key in shared:
+                verified = field_semantics.shared_verified_role(candidate, field_evidence)
+                if verified:
+                    entry['field_role'] = verified
+                continue
+            role, anchor = field_semantics.describe(entry, candidate, field_evidence)
+            action_role, action_refs = (None, ()) if role == 'Audio track title.' else action_semantics.describe(entry, candidate, action_evidence)
+            if action_role:
+                entry['action_context'] = action_role
+                refs = [{'source': ref, 'context': action_sources[ref]}
+                        for ref in action_refs if ref in action_sources and len(ref) <= _NEIGHBOR_EXCERPT_LENGTH]
+                if refs:
+                    related[key] = refs
+                    kinds.setdefault(key, 'related')
+            if role:
+                entry['field_role'] = role
+            if key not in related and anchor and anchor != candidate.source and anchor in scanned_sources and len(anchor) <= _NEIGHBOR_EXCERPT_LENGTH:
+                related[key] = [{'source': anchor, 'context': scanned_sources[anchor]}]
+                kinds.setdefault(key, 'related')
+                continue
+            if key in related:
                 continue
             offset = context_positions.get(key)
             if offset is not None and any(x.source != candidate.source for x in context_groups[candidate.group]):
                 continue
             source = context_hints.get((candidate.group, candidate.position[1]))
             if source and source in scanned_sources and source != candidate.source:
-                related[key] = [{'source': source, 'context': 'Verified parent label in the same source container'}]
+                related[key] = [{'source': source, 'context': 'Associated label in the same interface section'}]
                 kinds[key] = 'related'
         for entry in entries:
             if entry['id'] in kinds:
                 entry['context_kind'] = kinds[entry['id']]
+            # Establish sharing and action semantics before assigning slot
+            # roles. Inline JSX elements already have their own provenance.
+            if entry['placeholders'] and entry['key'] != 'renderer/inline display':
+                meanings = slot_semantics.describe(entry, slot_evidence)
+                if meanings:
+                    entry['slot_meanings'] = meanings
         return Scan(version, fingerprint, entries, archive,
                     selected, imports, context_groups, context_positions, charge_catalog, suffix_signatures, inline_skeletons | deferred_inline, static_inline_texts, list(dynamic_candidates.values()), dynamic_sources, list(event_candidates.values()) + list(indirect_candidates.values()), list(career_local_candidates.values()), related, shared)
     except (OSError, KeyError, TypeError, UnicodeError, struct.error, json.JSONDecodeError) as error:
@@ -1490,9 +1752,14 @@ function match(value, rule, depth) {
     cursor = end + following.length;
   }
   values.push(value.slice(cursor, limit));
-  const isCourtDeadline = first === 'Next court date (' && pieces[1] === ') ';
+  // Match only validated TrialView template shapes gathered during scanning.
+  const burdenRule = (localization.trialBurdenTemplates || []).find(([parts]) =>
+    parts.length === pieces.length && parts.every((part, index) => part === pieces[index]));
+  if (burdenRule) for (const index of burdenRule[1]) values[index] = trialBurdenValue(values[index]);
+  if (pieces.length === 2 && first === 'Burnout stage now ' && last === '. Immediate attention required.') values[0] = careerBurnoutStage(values[0]);
+  const isCourtDeadline = rule[6] === 'court-deadline';
   if (isCourtDeadline && pieces.length === 4 && (!/^\d+$/.test(values[1]) || !/^\d{4}-\d{2}-\d{2}$/.test(values[2]))) return;
-  if (isCourtDeadline && pieces.length === 3 && last === '' && !/^\d{4}-\d{2}-\d{2}$/.test(values[1])) return;
+  if (isCourtDeadline && pieces.length === 3 && !/^\d{4}-\d{2}-\d{2}$/.test(values[1])) return;
   const pluralSuffixes = rule[5] || [];
   if (pluralSuffixes.some(index => !['', 's'].includes(values[index]))) return;
   const types = rule[4] || [];
@@ -1524,6 +1791,11 @@ function match(value, rule, depth) {
   return target.map(part => {
     if (typeof part !== "number") return part;
     const captured = values[part];
+    if (part === 1 && pieces[1]?.endsWith(' Grounds: ') && first.includes('Supreme Court granted review')) {
+      const reasons = captured.split('; ');
+      if (reasons.length > 1 && reasons.every(reason => exact.has(reason)))
+        return reasons.map(reason => exact.get(reason)).join(localization.targetLocale?.startsWith('zh') ? '；' : '; ');
+    }
     if (isCourtDeadline && part > 0) return captured;
     const sentenceSlot = part === 1 && ((first === 'Case ' && pieces.length === 3 &&
       (pieces[1] === ' finalized. Sentence: ' || pieces[1] === ' sentenced. ')) ||
@@ -1709,6 +1981,23 @@ export function localize(value) {
   if (typeof value !== "string") return value;
   const whole = exact.get(value);
   if (whole !== undefined) return whole;
+  // Component props can arrive prejoined. Only join two independently
+  // translated labels, never an unknown name or a free-form parenthesis.
+  if (value.length <= 240 && value.endsWith(")")) {
+    const split = value.lastIndexOf(" (");
+    if (split > 0 && !/[\r\n]/.test(value) &&
+        /^\([a-zA-Z][a-zA-Z ]{1,31}\)$/.test(value.slice(split + 1))) {
+      const title = exact.get(value.slice(0, split));
+      const suffix = exact.get(value.slice(split)) ?? exact.get(value.slice(split + 1));
+      if (title !== undefined && suffix !== undefined) {
+        return title + (/^\s|^（/.test(suffix) ? "" : " ") + suffix;
+      }
+    }
+  }
+  if (typeof versusSpecialVerdict === 'function' && value.startsWith('The jury will be given special verdict forms on ')) {
+    const line = versusSpecialVerdict(value);
+    if (line !== value) return line;
+  }
   const bail = typeof bailSummary === "function" ? bailSummary(value) : undefined;
   if (bail !== undefined) return bail;
   const sentenceEnvelopeResult = typeof sentenceEnvelope === "function" ? sentenceEnvelope(value) : undefined;
@@ -1853,7 +2142,17 @@ function renderChildren(children) {
       while (isText(children[index + 1])) index += 1;
       const group = children.slice(start, index + 1);
       const original = group.join("");
-      const translated = exact.get(original) ?? dynamicDisplay(original) ?? template(original, 2, 0, /[\r\n]/.test(original));
+      // A standalone label plus a colon, or a list marker plus a standalone
+      // label, remains the same exact entry. Do not split sentence punctuation
+      // or any group containing additional content: templates may reorder it.
+      let decorated;
+      if (group.length === 2 && group.every(part => typeof part === 'string')) {
+        if (/^\s*[:：]\s*$/.test(group[1]) && exact.has(group[0]))
+          decorated = exact.get(group[0]) + group[1];
+        else if (/^\s*[•●▪◦]\s*$/.test(group[0]) && exact.has(group[1]))
+          decorated = group[0] + exact.get(group[1]);
+      }
+      const translated = exact.get(original) ?? decorated ?? dynamicDisplay(original) ?? template(original, 2, 0, /[\r\n]/.test(original));
       if (translated !== original) {
         replacement.push(translated, ...group.slice(1).map(() => ""));
         changed = true;
@@ -1876,7 +2175,11 @@ function renderChildren(children) {
 function renderProps(type, props) {
   if (!props) return props;
   const tag = typeof type === "string" ? type : type?.[motion];
-  if (props['data-testid'] === 'financial-tab-trust' && !props.contentEditable
+  if (props['data-aat-versus-examiner'] && typeof versusExaminerProps === 'function')
+    return versusExaminerProps(tag, props);
+  const componentId = props['data-testid'];
+  if ((componentId === 'financial-tab-trust' || componentId === 'intake-decline-assignment-btn'
+       || (typeof componentId === 'string' && componentId.startsWith('case-need-action-'))) && !props.contentEditable
       && typeof scopedMeaning === 'function') {
     const label = scopedMeaning(tag, props);
     if (label !== undefined) return {...props, children: label};
@@ -1890,9 +2193,15 @@ function renderProps(type, props) {
       : attr === 'aria-label' && tag === 'div' && props.role === 'listitem' && /(?:^|\s)flex(?:\s|$)/.test(props.className || '') ? 'week' : null;
     const calendarResult = calendarKind ? calendarLabel(original, calendarKind) : original;
     const calendarRecognized = calendarKind && typeof original === 'string' && /^(?:Day \d{1,2}|(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday) \d{1,2})(?:, today)?, (?:nothing scheduled|\d{1,6} on the calendar)$/.test(original);
+    const blocked = attr === 'title' && typeof appearanceBlocked === 'function' ? appearanceBlocked(original, tag, props) : undefined;
     const report = attr === 'aria-label' && !excluded.has(tag) && !props.contentEditable && !exact.has(original) && typeof reportDisplay === 'function' ? reportDisplay(original, tag, props) : undefined;
-    const translated = calendarRecognized ? calendarResult : (report ?? localize(original));
+    const character = typeof characterAccessibility === 'function' ? characterAccessibility(tag, props, attr, original) : undefined;
+    const translated = calendarRecognized ? calendarResult : (character ?? blocked ?? report ?? localize(original));
     if (translated !== original) candidate = {...candidate, [attr]: translated};
+  }
+  if (props['data-aat-character-label']) {
+    candidate = {...candidate};
+    delete candidate['data-aat-character-label'];
   }
   if (props['data-aat-status-music'] || props['data-aat-status-quick']) {
     candidate = {...candidate};
@@ -1902,14 +2211,34 @@ function renderProps(type, props) {
   }
   if (excluded.has(tag) || (props.contentEditable && props.contentEditable !== "false")) return candidate;
   const scoped = typeof scopedMeaning === 'function' ? scopedMeaning(tag, props) : undefined;
-  if (props['data-aat-bar-probation']) {
+  if (props['data-aat-bar-probation'] || 'data-aat-call-decline' in props ||
+      'data-aat-juror-openness' in props || props['data-aat-relationship'] || props['data-aat-hearing-label']) {
     candidate = {...candidate};
     delete candidate['data-aat-bar-probation'];
+    delete candidate['data-aat-call-decline'];
+    delete candidate['data-aat-juror-openness'];
+    delete candidate['data-aat-relationship'];
+    delete candidate['data-aat-hearing-label'];
   }
   if (scoped !== undefined) return {...candidate, children: scoped};
+  const hearingLabel = typeof hearingLabelChildren === 'function' ? hearingLabelChildren(tag, props) : undefined;
+  if (hearingLabel !== undefined) return {...candidate, children: hearingLabel};
+  const relationship = typeof relationshipDisplay === 'function' ? relationshipDisplay(tag, props) : undefined;
+  if (relationship !== undefined) return {...candidate, children: relationship};
+  const offer = typeof offerChildren === 'function' ? offerChildren(tag, props) : undefined;
+  if (offer !== undefined) return {...candidate, children: offer};
   const controlled = typeof caseControlChildren === 'function' ? caseControlChildren(tag, props) : undefined;
   if (controlled !== undefined) return {...candidate, children: controlled};
   const original = props.children;
+  if (typeof appearanceBlocked === 'function') {
+    if (typeof original === 'string') {
+      const blocked = appearanceBlocked(original, tag, props);
+      if (blocked !== undefined) return {...candidate, children: blocked};
+    } else if (Array.isArray(original) && typeof original[0] === 'string') {
+      const blocked = appearanceBlocked(original[0], tag, props);
+      if (blocked !== undefined) return {...candidate, children: [blocked, ...original.slice(1)]};
+    }
+  }
   const classes = typeof props.className === 'string' ? props.className.split(/\s+/) : [];
   // These labels are built from verified case elements, not free-form prose.
   // Translate the original list before the generic joined-template renderer.
@@ -2088,12 +2417,15 @@ function translated(factory) {
 }
 
 export const j = {...originalRuntime, jsx: translated(originalRuntime.jsx), jsxs: translated(originalRuntime.jsxs)};
-export {versusEnum, evidenceTag, evidenceType};
+export {caseControlRoom, versusEnum, evidenceTag, evidenceType, bradyType, bradyCategory, deadlineLabel, deadlineBadge, versusSide, versusSpeaker, versusDemandLine, trialVote, financeField, financeMonth};
 """
 
 
-def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *, observations=None, catalog=None, target='en', plural_suffixes=None, inline_skeletons=(), static_inline_texts=(), dynamic_candidates=(), dynamic_sources=None, event_candidates=(), career_local_candidates=()) -> bytes:
+def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *, observations=None, catalog=None, target='en', plural_suffixes=None, inline_skeletons=(), static_inline_texts=(), dynamic_candidates=(), dynamic_sources=None, event_candidates=(), career_local_candidates=(), entries=None) -> bytes:
+    import trial_votes
     import versus_outcome
+    import versus_display
+    import scoped_meaning
     whole = {}
     patterns = []
     inline_rules = {}
@@ -2105,9 +2437,23 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
     versus_enums = {}
     inline_sources = {source for _, source in inline_skeletons}
     line_aliases = {}
+    import deadline_display, offer_display, portal_display, relationship_display, hearing_labels
     for item, value in translated:
-        if item.key in ('renderer/PracticeDashboard/license status', 'renderer/PracticeDashboard/trust account',
-                        'renderer/PracticeDashboard/bar probation'):
+        if item.key in (portal_display.KEY, portal_display.STATUS_KEY, portal_display.TYPE_KEY,
+                        portal_display.AGENCY_KEY, relationship_display.KEY, hearing_labels.KEY):
+            continue
+        if item.key in (deadline_display.KEY, offer_display.KEY):
+            continue
+        if item.key in ('renderer/CaseWorkspaceView/appellate issue category', 'renderer/TrialView/burden display value', 'renderer/PracticeDashboard/burnout stage'):
+            continue
+        if item.key in ('renderer/PracticeDashboard/finance expense category', 'renderer/PracticeDashboard/finance transaction source'):
+            continue
+        if item.key == trial_votes.KEY:
+            continue
+        if item.key in ('renderer/MasterDocumentViewer/docket hearing type',
+                        'renderer/PracticeDashboard/planner suggestion minutes'):
+            continue
+        if item.key in scoped_meaning.SCOPED_KEYS:
             continue
         if item.key == 'renderer/career/generated case caption':
             continue
@@ -2137,7 +2483,8 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
         if item.key.startswith(enum_prefix):
             versus_enums[item.key[len(enum_prefix):] + '\0' + item.source] = value
             continue
-        if item.source in (*versus_outcome.VERDICTS, versus_outcome.APPEAL):
+        if item.source in (*versus_outcome.VERDICTS, versus_outcome.APPEAL, versus_display.SPECIAL_VERDICT,
+                           versus_display.PRODUCED, versus_display.ALREADY):
             versus_rules[item.source] = value
         if item.source in {'The State charges {0} with {1} in {2}. The defendant has entered a plea of not guilty and the matter is set for trial.',
                            'The State relies principally on {0}.', '{0} and {1}'}:
@@ -2166,7 +2513,8 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
                 slots = ()
             if slots:
                 rendered = ['' if isinstance(part, int) and part in slots else part for part in rendered]
-            patterns.append((pieces, rendered, item.modes, item.variable_types, slots))
+            marker = ('court-deadline',) if item.key == 'renderer/CaseWorkspaceView/court deadline' else ()
+            patterns.append((pieces, rendered, item.modes, item.variable_types, slots, *marker))
         else:
             whole[item.source] = value
             if item.source != item.source.strip():
@@ -2184,7 +2532,7 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
         if replacement:
             whole.setdefault(original, replacement)
     patterns.sort(key=lambda rule: (-sum(len(fragment) for fragment in rule[0]), len(rule[0])))
-    patterns = [(rule[0], rule[1], rule[2], rank, rule[3], rule[4]) for rank, rule in enumerate(patterns)]
+    patterns = [(*rule[:3], rank, *rule[3:]) for rank, rule in enumerate(patterns)]
     renderer = (
         f'import {{j as originalRuntime}} from {json.dumps(import_path)};\n'
         f'export * from {json.dumps(import_path)};\n'
@@ -2217,7 +2565,12 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
     import career_evidence_tags
     evidence_types = career_evidence_tags.type_aliases(translated, (dynamic_sources or {}).get('evidence_type', set()))
     planner_deadlines = planner_display.deadline_rules(translated)
-    payload = {"evidenceTags": evidence_tags, "evidenceTypes": evidence_types, "plannerActions": planner_actions, "plannerDeadlines": planner_deadlines, "dynamicObjections": dynamic_objections, "dynamicLabels": dynamic_labels, "dynamicTitles": dynamic_titles, "dynamicRules": dynamic_rules, "whole": list(whole.items()), "templates": patterns, "inlineRules": list(inline_rules.items()), "inlineSkeletons": list(inline_skeletons), "timelineRules": list(timeline_rules.items()), "calendarCategories": list(calendar_categories.items()), "calendarRules": list(calendar_rules.items()), "versusRules": list(versus_rules.items()), "versusEnums": list(versus_enums.items()), "juryElementRules": jury_elements.aliases(translated)}
+    payload = {"targetLocale": target, "evidenceTags": evidence_tags, "evidenceTypes": evidence_types, "bradyTypes": career_evidence_tags.type_aliases([(item, value) for item, value in translated if item.key in (career_evidence_tags.KEY, career_evidence_tags.TYPE_KEY)], (dynamic_sources or {}).get("evidence_type", set())), "bradyCategories": career_evidence_tags.brady_aliases(translated), "plannerActions": planner_actions, "plannerDeadlines": planner_deadlines, "dynamicObjections": dynamic_objections, "dynamicLabels": dynamic_labels, "dynamicTitles": dynamic_titles, "dynamicRules": dynamic_rules, "whole": list(whole.items()), "templates": patterns, "inlineRules": list(inline_rules.items()), "inlineSkeletons": list(inline_skeletons), "timelineRules": list(timeline_rules.items()), "calendarCategories": list(calendar_categories.items()), "calendarRules": list(calendar_rules.items()), "versusRules": list(versus_rules.items()), "versusEnums": list(versus_enums.items()), "juryElementRules": jury_elements.aliases(translated)}
+    import calendar_accessibility
+    payload['calendarPlannerLabels'] = calendar_accessibility.planner_label_rules(translated, (dynamic_sources or {}).get('calendar_planner_labels', set()))
+    payload['trialVoteRules'] = [(item.source, value) for item, value in translated
+                                 if item.source in ('{0} NG', '{0} G') and item.expanded == ('{0}',)
+                                 and item.key in (trial_votes.KEY, 'renderer/TrialView/span/children')]
     event_sources = {item.source for item in event_candidates}
     payload['eventPatterns'] = [_PLACEHOLDER.split(item.source) for item, value in translated
                                 if item.source in event_sources and item.expanded]
@@ -2227,14 +2580,40 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
     payload['communicationRule'] = communication_rule
     import sentence_display, case_controls
     payload['sentenceRules'] = sentence_display.rules(translated)
+    payload['deadlineLabels'] = deadline_display.aliases(translated)
+    payload['portalDisplay'] = portal_display.aliases(translated)
+    payload['relationshipDisplay'] = relationship_display.aliases(translated)
+    payload['hearingLabels'] = hearing_labels.aliases(translated)
+    payload['offerRules'] = offer_display.rules(translated)
     payload['sentenceEnvelopeRules'] = sentence_display.envelope_rules(translated)
     payload['caseControlRules'] = case_controls.rules(translated)
+    payload['plannerMinutes'] = planner_display.minute_rules(translated)
     import scoped_meaning
     payload['scopedMeanings'] = scoped_meaning.rules(translated)
     import short_display
+    prep_role_values = defaultdict(set)
+    prep_role_fold = defaultdict(set)
+    for item, value in translated:
+        if not item.expanded:
+            prep_role_values[item.source].add(value)
+            prep_role_fold[item.source.casefold()].add(value)
+    payload['prepWitnessRoles'] = []
+    for source in sorted((dynamic_sources or {}).get('prep_witness_role', set())):
+        values = prep_role_values.get(source) or prep_role_fold.get(source.casefold(), set())
+        if len(values) == 1:
+            payload['prepWitnessRoles'].append((source, next(iter(values))))
+    import docket_display
+    payload['docketTemplates'] = [(source, value) for source in docket_display.TEMPLATES for item, value in translated if item.source.casefold() == source.casefold() and item.expanded == ('{0}',)]
+    payload['docketUnassigned'] = next((value for item, value in translated if item.source.casefold() == 'unassigned' and not item.expanded), None)
+    payload['docketHearingTypes'] = [(item.source, value) for item, value in translated if item.key == docket_display.KEY]
     payload['crossParts'] = short_display.aliases(translated, dynamic_sources or {})
     import trial_composites
     payload['trialPeopleRules'] = trial_composites.rules(translated)
+    import trial_burden_display
+    payload['trialBurdenValues'] = trial_burden_display.rules(translated)
+    import career_warnings
+    payload['burnoutStages'] = career_warnings.rules(translated)
+    payload['trialBurdenTemplates'] = trial_burden_display.templates(translated)
     import report_display
     payload['reportRules'] = report_display.rules(translated)
     payload['reportDocumentRules'] = report_display.document_rules(translated)
@@ -2253,21 +2632,34 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
     payload['financeNames'], payload['financeTemplates'], payload['financeOuter'] = finance_display.rules(
         translated, (dynamic_sources or {}).get('finance_names', set()),
         (dynamic_sources or {}).get('finance_templates', set()))
+    payload['financeCategories'] = finance_display.code_rules(translated, (dynamic_sources or {}).get('finance_category', set()), finance_display.CATEGORY_KEY)
+    payload['financeSources'] = finance_display.code_rules(translated, (dynamic_sources or {}).get('finance_source', set()), finance_display.SOURCE_KEY)
+    import appeal_display
+    payload['appealCategories'], payload['appealStandards'] = appeal_display.rules(
+        translated, (dynamic_sources or {}).get('appeal_category', set()), (dynamic_sources or {}).get('appeal_standard', set()))
     import career_schedule
     payload['hearingScheduleRules'] = career_schedule.rules(translated)
     title_sources = {item.source for item in career_local_candidates if item.key == 'renderer/ArraignmentOverlay/recorded appearance title' and item.expanded == ('{0}',)}
     payload['appearanceTitles'] = [(item.source, value) for item, value in translated if item.source in title_sources]
     note_sources = {item.source for item in career_local_candidates if item.key == 'renderer/ArraignmentOverlay/recorded hearing outcome' and item.expanded}
     payload['appearanceNotePatterns'] = [_PLACEHOLDER.split(item.source) for item, value in translated if item.source in note_sources]
-    body = _RENDERER
+    body = appeal_display.RENDERER + _RENDERER
     import calendar_accessibility
-    import versus_display
+    payload['versusAggravators'] = versus_display.aggravator_aliases(
+        translated, (dynamic_sources or {}).get('aggravator', set()))
+    import versus_sides
+    payload['versusSides'] = versus_sides.aliases(entries, target)
+    payload['versusSpeakers'] = versus_sides.speaker_aliases(entries, target)
+    body = versus_sides.RENDERER + body
     import versus_enums as versus_enums_module
     import quoted_display
     import career_enum_display
     import career_evidence_tags
     import trial_composites
-    body = scoped_meaning.RENDERER + case_controls.RENDERER + sentence_display.RENDERER + short_display.RENDERER + trial_composites.RENDERER + report_display.RENDERER + status_display.RENDERER + indirect_messages.RENDERER + career_display.RENDERER + printed_evidence.RENDERER + finance_display.RENDERER + career_schedule.RENDERER + career_evidence_tags.RENDERER + career_enum_display.RENDERER + planner_display.RENDERER + calendar_accessibility.RENDERER + jury_elements.RENDERER + quoted_display.RENDERER + versus_enums_module.RENDERER + versus_display.RENDERER + versus_outcome.RENDERER + body
+    body = career_warnings.RENDERER + trial_burden_display.RENDERER + trial_votes.RENDERER + docket_display.RENDERER + scoped_meaning.RENDERER + case_controls.RENDERER + sentence_display.RENDERER + short_display.RENDERER + trial_composites.RENDERER + report_display.RENDERER + status_display.RENDERER + indirect_messages.RENDERER + career_display.RENDERER + printed_evidence.RENDERER + finance_display.RENDERER + career_schedule.RENDERER + career_evidence_tags.RENDERER + career_enum_display.RENDERER + planner_display.RENDERER + calendar_accessibility.RENDERER + jury_elements.RENDERER + quoted_display.RENDERER + versus_enums_module.RENDERER + versus_display.RENDERER + versus_outcome.RENDERER + body
+    body = deadline_display.RENDERER + offer_display.RENDERER + body
+    body = portal_display.RENDERER + relationship_display.RENDERER + hearing_labels.RENDERER + body
+    body += "\nexport {portalContent, portalEnum, portalAuthor};\n"
     body = body.replace('  const dynamic = dynamicDisplay(value);', '  const planner = plannerDisplay(value);\n  if (planner !== undefined) return planner;\n  const dynamic = dynamicDisplay(value);', 1)
     if target.lower().startswith('zh'):
         import live_extra
@@ -2320,7 +2712,7 @@ function translated(factory) {''')
                 by_source[item.source].add(value.strip())
         options = [{**item, 'translation': next(iter(by_source[item['name']])) if len(by_source[item['name']]) == 1 else ''} for item in catalog]
         body += charge_ui.javascript(options, target)
-    body += "\nexport {careerWitnessRole, careerChain, printedLayout, printedFit, printedScale, statusLabel, statusMusic, statusMilestone, statusSuggestion, statusShort, statusObjection, trialGlossaryParts, trialGlossaryFind, trialPeopleDescription, crossPart};\n"
+    body += "\nexport {plannerMinutes, plannerWitnessDetail, docketJudge, docketTitle, careerPrepRole, careerWitnessRole, careerChain, printedLayout, printedFit, printedScale, statusLabel, statusMusic, statusMilestone, statusSuggestion, statusShort, statusObjection, trialGlossaryParts, trialGlossaryFind, trialPeopleDescription, trialBurdenValue, careerBurnoutStage, crossPart, appealField, calendarTaskType, calendarTaskLabel};\n"
     return renderer + b"const localization = " + _json_bytes(payload) + b";\n" + body.encode("utf-8")
 
 
@@ -2415,7 +2807,7 @@ def _tutorial_dom_text(data: bytes, name: str) -> bytes:
     return (f'import {{localize as {alias}}} from "./{_FACADE_NAME}";\n'.encode() + data)
 
 
-def build(scanned: Scan, translations: dict[str, str], target: str, output: str, *, collect_runtime: bool = False) -> int:
+def build(scanned: Scan, translations: dict[str, str], target: str, output: str, *, collect_runtime: bool = False, locked_ids=()) -> int:
     """Create a validated new ASAR containing the translated presentation layer."""
     if not isinstance(target, str) or not _LOCALE.fullmatch(target):
         raise ValueError("目标语言代码无效。")
@@ -2431,7 +2823,9 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
         if _fingerprint(archive.path) != scanned.fingerprint:
             raise ValueError("游戏包在扫描后已发生改变。请重新扫描。")
         vendor = next(iter(scanned._imports.values()))[0][2]
-        facade = _localization(vendor, prepared, observations=list(scanned._candidates.values()) if collect_runtime else None,
+        entries = [dict(entry, translation=translations.get(entry['id'], ''), locked=entry['id'] in locked_ids)
+                   for entry in scanned.entries]
+        facade = _localization(vendor, prepared, entries=entries, observations=list(scanned._candidates.values()) if collect_runtime else None,
                                catalog=scanned._charge_catalog, target=target, plural_suffixes=scanned._plural_suffixes,
                                dynamic_candidates=scanned._dynamic_candidates, dynamic_sources=scanned._dynamic_sources, event_candidates=scanned._event_candidates, career_local_candidates=scanned._career_local_candidates,
                                inline_skeletons=scanned._inline_skeletons, static_inline_texts=scanned._static_inline_texts)
@@ -2468,19 +2862,47 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
                 data = status_display.patch(data, name)
                 import scoped_meaning
                 data = scoped_meaning.patch(data, name)
+                import portal_display, relationship_display, hearing_labels
+                data = portal_display.patch(data, name)
+                data = relationship_display.patch(data, name)
+                data = hearing_labels.patch(data, name)
+                import case_controls
+                data = case_controls.patch(data, name)
+                import deadline_display
+                data = deadline_display.patch(data, name)
                 import notification_localize
                 data = notification_localize.patch(data, name)
                 import career_display
                 data = career_display.patch(data, name)
                 import printed_evidence
                 data = printed_evidence.patch(data, name)
+                import docket_display
+                data = docket_display.patch(data, name)
+                import planner_display
+                data = planner_display.patch(data, name)
+                import calendar_accessibility
+                data = calendar_accessibility.patch(data, name)
+                import finance_display
+                data = finance_display.patch(data, name)
                 import career_enum_display
                 data = career_enum_display.patch(data, name)
+                import career_warnings
+                data = career_warnings.patch(data, name)
+                import appeal_display
+                data = appeal_display.patch(data, name)
                 import versus_enums
                 data = versus_enums.patch(data, name)
+                import versus_sides
+                data = versus_sides.patch(data, name)
+                import versus_display
+                data = versus_display.patch(data, name)
                 data = glossary_patch.patch(data, name, _FACADE_NAME)
                 import trial_composites
                 data = trial_composites.patch(data, name, _parse, _walk, _FACADE_NAME)
+                import classroom_feedback
+                data = classroom_feedback.patch(data, name, _parse, _FACADE_NAME)
+                import trial_votes
+                data = trial_votes.patch(data, name)
                 data = _tutorial_dom_text(data, name)
                 _parse(data, name)
                 replacements[name] = data
@@ -2497,6 +2919,8 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
                     if name.startswith(f"{_ASSETS}/") and name.endswith(".css"):
                         original = archive.read(file, name)
                         styled = _add_fonts(original.decode("utf-8"), fonts, html=False).encode("utf-8")
+                        if re.search(r'CaseWorkspaceView-[\w-]+\.css$', name) and b'.relationship-network' in original:
+                            styled += b'\n.relationship-network .relationship-node-stats{display:flex;gap:.5rem;flex-wrap:wrap}.relationship-network .relationship-filter-select,.relationship-network .relationship-filter-select option{background-color:#111827;color:#f9fafb}\n'
                         if styled != original:
                             replacements[name] = styled
             replacements[_HTML] = html

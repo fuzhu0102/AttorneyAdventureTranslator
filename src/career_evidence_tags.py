@@ -38,7 +38,8 @@ def type_aliases(translated, domain):
             grouped.setdefault(item.source.replace('_', ' ').casefold(), set()).add(value)
     result = []
     for label in sorted(domain):
-        exact = {value for item, value in translated if not item.expanded and item.source == label}
+        exact = {value for item, value in translated if not item.expanded and item.source == label
+                   and item.key == 'renderer/CaseWorkspaceView/game data/label'}
         choices = exact or grouped.get(label.casefold(), set())
         if len(choices) == 1: result.append((label, next(iter(choices))))
     return result
@@ -176,10 +177,40 @@ def candidates(screen, root, data, walk, name, literal):
     return output
 
 
+# Values and labels are the verified Brady Ledger classification buttons.
+BRADY_LABELS = {'unsure': 'Unsure', 'inculpatory': 'Inculpatory',
+                'exculpatory': 'Exculpatory (Brady)', 'impeachment': 'Impeachment (Giglio)'}
+
+def brady_aliases(translated):
+    result = []
+    for value, label in BRADY_LABELS.items():
+        choices = {translation for item, translation in translated
+                   if not item.expanded and item.source == label
+                   and item.key == 'renderer/CaseWorkspaceView/game data/label'}
+        if len(choices) == 1:
+            result.append((value, next(iter(choices))))
+    return result
+
+_BRADY_SITE = re.compile(rb'(p\?\.type&&[\w$]+\.jsx\(["\']div["\'],\{className:["\']text-xs uppercase tracking-wider text-slate-500 mt-0\.5["\'],children:)(p\.type)(\}\)\]\}\),[\w$]+\.jsx\(["\']div["\'],\{className:`text-xs font-bold uppercase tracking-wide \$\{[\w$]+\(o\.category\)\}`,children:)(o\.category)(\}\))')
+
+def patch_brady(data):
+    # Anchor to the panel and its button table, and require a single exact site.
+    if b'brady-ledger-panel' not in data: return data
+    if any((b'value:"' + key.encode() + b'",label:"' + label.encode() + b'"') not in data
+           for key, label in BRADY_LABELS.items()): return data
+    matches = list(_BRADY_SITE.finditer(data))
+    if len(matches) != 1: return data
+    m = matches[0]
+    return (data[:m.start()] + m.group(1) + b'__aatBradyType(' + m.group(2) + b')' + m.group(3)
+            + b'__aatBradyCategory(' + m.group(4) + b')' + m.group(5) + data[m.end():])
+
 _SITE = re.compile(rb'(\.tags\?\.map\(([\w$]+)=>[\w$]+\.jsx\(["\']span["\'],\{[^{}]{0,600}?children:)(\2)(\})')
 
 def patch(data, path):
     if re.search(r'(?:^|/)CaseWorkspaceView-[\w-]{8}\.js$', path):
+        brady = patch_brady(data)
+        if brady != data:
+            data = b'import {bradyType as __aatBradyType, bradyCategory as __aatBradyCategory} from "./attorney-adventure-localization.js";\n' + brady
         if not type_display_site('CaseWorkspaceView', data): return data
         ident = re.escape(re.search(_TYPE_CARD, data).group(1))
         card = re.compile(rb'(className:["\']evidence-card__type["\'],children:)('+ident+rb'\([\w$]+\.type\))')
@@ -198,6 +229,14 @@ def patch(data, path):
 RENDERER = r'''
 const evidenceTags = new Map(localization.evidenceTags || []);
 const evidenceTypes = new Map(localization.evidenceTypes || []);
+const bradyCategories = new Map(localization.bradyCategories || []);
+const bradyTypes = new Map(localization.bradyTypes || []);
+function bradyCategory(value) { return bradyCategories.get(value) ?? value; }
+function bradyType(value) {
+  if (typeof value !== 'string') return value;
+  const label = value.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+  return bradyTypes.get(label) ?? value;
+}
 function evidenceTag(value) {
   return typeof value === 'string' ? (evidenceTags.get(value) ?? value) : value;
 }

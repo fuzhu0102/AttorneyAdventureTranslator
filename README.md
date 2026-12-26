@@ -1,14 +1,25 @@
-# Attorney Adventure 汉化器 v0.1.7
+# Attorney Adventure 汉化器 v0.1.8
 
 这是专门给 Steam 版 **Attorney Adventure** 做的 Windows 汉化器。游戏安装目录也可能叫 **Alien Attorney Adventure**。它可以翻译菜单、剧情和庭审文本，保存你改过的译文，在游戏更新后接着翻译新内容。
 
-v0.1.7 扩展了生涯模式和本地 AI 对抗模式的翻译覆盖，包括案件与庭审、量刑、日程、证物、财务日结和报告等界面，并改进提示词及动态内容的显示。不同环节仍可能出现尚未识别的英文。
+[下载 Windows 版](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/latest) · [第一次使用](#第一次使用) · [当前局限](#当前局限) · [English](#english-quick-start)
 
-从旧版升级时，请使用原来的程序文件夹和配置，扫描游戏并补译新增条目；退出游戏后重新安装汉化。已有译文和自定义提示词会保留。
+**下载的 EXE 是翻译工具。** 首次使用需要选择翻译服务，自己生成译文。使用在线服务会把待译文本和相关上下文发送给服务商，可能产生费用或消耗订阅额度。
+
+v0.1.8 改进了庭审、日程和案件报告中动态文字的识别。翻译和复核时，程序会尽量说明数字代表什么、界面操作会带来什么结果。现在也可以从文件导入术语表。
+
+**从旧版升级**　把新版 EXE 放到原来的文件夹，保留 `config.json` 和 `translation-memory`。打开新版后依次点击「扫描游戏」「开始翻译」，补齐新增内容。退出游戏，再点「安装到游戏」。能匹配的旧译文和自定义提示词会保留。
+
+## 当前局限
+
+- **显示“翻译完成”后，游戏里仍可能出现英文。** 进度只统计扫描到的条目。游戏会在游玩时把人名、数字和不同句子片段拼在一起，同一页可能有的行已翻译，有的行仍是英文。下方的「漏译收集」能帮助找回一部分，无法保证全部捕获。
+- **数字和单位正确，整句话也可能译错。** 例如，生涯统计中“为客户争取减少的刑期”曾被译成“几个月未接客户”。看到量刑、期限或操作耗时与实际情况不符时，请在「译文库」对照英文原文和上下文。人名、地名和案件编号有时会有意保留原文。
+- **自动复核会漏掉错误，也可能只改措辞。** 升级并重新扫描不会自动修正已有译文。发现问题时，可在「译文库」选中相关条目重译，或双击修改后锁定。使用复核时，请先对照原文，再决定是否应用建议。
+- **中文输入和搜索只在部分界面生效。** 遇到无法识别的罪名或搜索词，可改用目录中的英文原名。警方建议来自游戏本身，汉化器不会替你判断哪项指控成立。
 
 ## 第一次使用
 
-1. 把 `AttorneyAdventureTranslator.exe` 放进你可以写入的普通文件夹，双击打开。左下角可以切换简体中文和英语界面。
+1. 在下载页的 **Assets** 下选择 `AttorneyAdventureTranslator-v0.1.8.exe`，放进你可以写入的普通文件夹，双击打开。左下角可以切换简体中文和英语界面。
 2. 在「工作台」选择游戏安装目录，把译入语言设为「简体中文」，点击「扫描游戏」。找不到游戏目录时，可以在 Steam 库里右键游戏，选择「管理 → 浏览本地文件」。
 3. 到「服务与设置」选择翻译服务，按界面提示登录或填写该服务提供的密钥。使用「ChatGPT 订阅」时，在浏览器中完成授权，再回到汉化器选择模型。翻译会使用账号可用的订阅用量，可点「管理用量」查看。点击「测试连接」可以先试译一句。模型配置方案和提示词方案各有自己的「保存」按钮，需要分别保存；保存后相应状态显示绿色「·已保存」。鼠标停在带圈的问号上可以查看详细说明。
 4. 回到工作台，点击「开始翻译」。进度栏会在有足够数据后显示预计完成时间。需要离开时，点击「暂停」，等程序确认后关闭。已完成的译文会保留，下次可以接着翻译。
@@ -22,7 +33,7 @@ v0.1.7 扩展了生涯模式和本地 AI 对抗模式的翻译覆盖，包括案
 
 ## 本地 AI 对抗模式
 
-本版补充了本地 AI 对抗模式中的界面和庭审文本。请在升级后重新扫描并补译新增条目；不同环节仍可能出现尚未识别的英文，可通过漏译收集检查。
+汉化范围包括本地 AI 对抗模式中的界面和庭审文本。不同环节仍可能出现尚未识别的英文，可通过漏译收集检查。
 
 ## 复核和游戏更新
 
@@ -44,21 +55,34 @@ v0.1.7 扩展了生涯模式和本地 AI 对抗模式的翻译覆盖，包括案
 
 模型配置方案与提示词方案相互独立：模型方案保存服务、模型及调用设置；提示词方案把翻译提示词、复核提示词和术语表作为一组。可以分别新建和切换，在同一次会话中切换回来继续编辑草稿。红色「·未保存」表示对应改动还没有写入文件；分别点击模型方案和提示词方案旁的「保存」，才能跨会话保留各自的修改。运行翻译或复核时使用当前选中的模型和当前提示词内容。需要跨会话使用密钥时，请勾选「在这台 Windows 电脑上记住密钥」。
 
-自定义翻译或复核提示词时，在需要插入术语表的位置保留 `{glossary}`；提示词不含这个占位符时，术语表不会自动附加到该请求。
+在「术语表」旁点「导入术语表」，选择 UTF-8 编码的 CSV、TSV 或 TXT 文件。表格第一列填原文，第二列填译法。文本文件每行写一组，如 `Checking account = 支票账户`。如果新旧译法冲突，原表会保持不变。导入后请检查内容，再点提示词方案旁的「保存」。
+
+使用内置提示词时，格式规范的术语表只会发送本批原文匹配的词条。自定义提示词如需使用术语表，请保留 `{glossary}`，该位置会插入完整术语表。
 
 升级后，旧版本模型方案中的自定义翻译提示词、复核提示词和术语表会自动载入提示词方案，供检查和继续编辑；需要跨会话保留时，请点击提示词方案旁的「保存」。 未修改过的内置提示词方案会自动更新为新版精简默认提示词；自定义内容保留。
 
-上下文翻译和复核会参考同一原文序列的前后条目；没有相邻条目时，也可能提供已确认关联的参考内容。前后各取条数可分别设置，范围为 0 至 30；参考内容仅用于帮助理解，不作为待翻译或复核条目。
+上下文翻译和复核会参考相邻条目，也可能参考同一界面的固定标签、已确认的罪名译法和数字含义。前后各取条数可分别设置，范围为 0 至 30。参考内容仅用于帮助理解，不会作为本轮待翻译或复核的条目。
 
 升级时把新版 EXE 放在原处即可。首次打开便携版时，如果同目录还没有数据，程序会尝试接续上一版保存在 Windows 用户目录里的设置和译文。在另一台电脑上使用时，可以一并复制设置文件和译文库文件夹，并在需要时重新登录或填写密钥。
-
-本版补充扫描了动态状态和教程提示。升级后重新扫描游戏，点击「开始翻译」补译新增条目；完成后退出游戏，再点击「安装到游戏」。已有可匹配的译文会继续使用。
 
 ## 许可证
 
 汉化器以 [GNU 通用公共许可证第 3 版](LICENSE) 开源。游戏和游戏素材归其权利人所有。
 
 ## English quick start
+
+[Download for Windows](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/latest). The EXE generates translations using a service you choose. Online services receive the text and its context and may charge you or use your subscription quota.
+
+### Current limitations
+
+- Completion covers scanned entries only. The game assembles some lines during play, so English fragments can remain beside translated text. Missed-text collection can recover some of them. Names and case numbers may intentionally stay in English.
+- A translation can get the unit right and the meaning wrong. For example, a career statistic about months taken off clients’ sentences was once read as months without clients. Check the original wording for sentencing, deadlines and time costs.
+- Automated review can miss errors or suggest cosmetic edits. Rescanning keeps matching translations. Check suggestions before applying them, or retranslate selected entries and lock any manual corrections.
+- Translated input and search work only in supported fields. Try the original English name if a match fails. Police recommendations come from the game and do not guarantee that a charge is supported.
+
+### Setup and upgrades
+
+To upgrade, put the new EXE next to your existing settings and translation library, scan again, translate new entries, then close the game and reinstall the patch.
 
 This Windows app localizes the Steam game **Attorney Adventure**. Run the EXE from a folder you can write to, select the game's installation folder and target language, and scan the game. Choose and test a translation service in Settings. Model profiles and prompt profiles have separate Save buttons. Prompt profiles group the translation prompt, review prompt, and glossary; include `{glossary}` in a custom prompt to send the glossary. Then start translating in Workspace. Hover over a circled question mark for help.
 
@@ -73,8 +97,6 @@ Missed-text collection is off by default. Records stay under `%APPDATA%\attorney
 The charge entry offers a searchable charge catalog; police recommendations remain unchanged for reference. You can enter English or translated names and review possible spelling corrections or ambiguous matches before submission. Charge entry in plea negotiations provides similar assistance; check the result displayed by the game.
 
 Evidence, contacts, legal terms and legal authorities can be searched using original text or available displayed translations. This depends on saved translations and supported game interface versions; use the original wording where no translation is available. Courtroom rhetoric recognizes some simplified and traditional Chinese keywords while retaining the game’s original word-count rules; IRAC still requires at least 40 characters per section. Free text, case numbers, names, shortcuts and game data are not automatically rewritten. Reading missed-text records reanalyzes retained observations using the current rules.
-
-内嵌文本中的固定界面标签在可确定且无歧义时会作为上下文提供给翻译服务；动态值和个人信息不会作为槽位内容提供。
 
 For inline text, unambiguous fixed interface labels may be provided as translation context. Dynamic values and personal data are not included as slot content.
 

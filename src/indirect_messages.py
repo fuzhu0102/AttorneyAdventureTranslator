@@ -5,7 +5,7 @@ import re
 MAX_VARIANTS = 24
 
 
-def collect(screen, root, data, walk, name, literal, decode, scope, record, dest):
+def collect(screen, root, data, walk, name, literal, decode, scope, record, dest, *, observe=None):
     nodes = list(walk(root))
     bindings = {}
     for node in nodes:
@@ -31,6 +31,36 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                 return None
             current = scope(current.parent) if current.parent is not None else None
         return None
+
+    # The petition engine appends one or more grounds, then a different
+    # function joins those strings into a single notification slot.
+    if screen == 'Main game' and b'.grounds.join("; ")' in data:
+        arrays = set()
+        for obj in nodes:
+            if obj.type != 'object':
+                continue
+            props = {name(p.child_by_field_name('key'), data): p.child_by_field_name('value')
+                     for p in obj.named_children if p.type == 'pair'}
+            if not {'grantChance', 'grounds'} <= props.keys():
+                continue
+            origin = resolve(props['grounds'])
+            if origin is not None and origin.type == 'array' and not origin.named_children:
+                arrays.add(origin.id)
+        for call in nodes:
+            if call.type != 'call_expression':
+                continue
+            fn = call.child_by_field_name('function')
+            if fn is None or fn.type != 'member_expression' or name(fn.child_by_field_name('property'), data) != 'push':
+                continue
+            origin = resolve(fn.child_by_field_name('object'))
+            args = call.child_by_field_name('arguments')
+            if origin is None or origin.id not in arrays or args is None or len(args.named_children) != 1:
+                continue
+            arg = args.named_children[0]
+            parsed = literal(arg, data) if arg.type == 'string' else None
+            if parsed and not parsed[1] and ' ' in parsed[0] and len(parsed[0]) <= 180:
+                record(dest, parsed[0], 'Main game • petition ground', 'renderer/Main game/petition ground',
+                       (), 2, preserve_existing=True)
 
     writes = {}
     for node in nodes:
@@ -76,7 +106,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
         if node.type == 'identifier':
             bound = resolve(node)
             if bound is None:
-                return [([None], {})]
+                return [([node], {})]
             values = [bound] + [rhs for position, rhs in writes.get(bound.id, []) if position < limit]
             if len(values) > 8:
                 return [([None], {})]
@@ -84,7 +114,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
             for value in values:
                 if value.type in ('string','template_string','ternary_expression','binary_expression','parenthesized_expression'):
                     result.extend(expand(value, limit, depth+1, seen))
-            return result if result and len(result) <= MAX_VARIANTS else [([None], {})]
+            return result if result and len(result) <= MAX_VARIANTS else [([node], {})]
         if node.type in ('member_expression','subscript_expression'):
             owner = node.child_by_field_name('object')
             table = resolve(owner) if owner is not None and owner.type == 'identifier' else None
@@ -96,7 +126,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                               if key is None or name(p.child_by_field_name('key'),data) == name(key,data)]
                     if values and all(v is not None and v.type == 'string' for v in values):
                         return sum((expand(v,limit,depth+1,seen) for v in values),[])
-            return [([None], {})]
+            return [([node], {})]
         if node.type == 'parenthesized_expression' and len(node.named_children) == 1:
             return expand(node.named_children[0], limit, depth+1, seen)
         if node.type == 'ternary_expression':
@@ -118,7 +148,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                 return merge(expand(left,limit,depth+1,seen), expand(right,limit,depth+1,seen))
             if raw in (b'||',b'??'):
                 first = expand(left,limit,depth+1,seen)
-                if any(any(piece is None for piece in parts) for parts, _ in first):
+                if any(not isinstance(piece, str) for parts, _ in first for piece in parts):
                     return first
                 return first + expand(right,limit,depth+1,seen)
         if node.type == 'template_string':
@@ -138,9 +168,9 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                 owner = fn.child_by_field_name('object')
                 if owner is not None and owner.type == 'template_string':
                     choices = expand(owner,limit,depth+1,seen)
-                    if any(any(piece is None for piece in parts) for parts,_ in choices):
+                    if any(not isinstance(piece, str) for parts,_ in choices for piece in parts):
                         choices = [(parts,conditions) for parts,conditions in choices
-                                   if any(piece is None for piece in parts) or not ''.join(parts).endswith(' ')]
+                                   if any(not isinstance(piece, str) for piece in parts) or not ''.join(parts).endswith(' ')]
                     return choices
             target = resolve(fn) if fn is not None and fn.type == 'identifier' else None
             returns = pure_returns(target)
@@ -152,7 +182,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                     (literal(x.child_by_field_name(field),data) or (None,))[0] == ''
                     for field in ('consequence','alternative')) for x in walk(target))
                 if formatter and empty_branch:
-                    return [([None], {})]
+                    return [([node], {})]
                 # Locale lookup functions are not pure-return value maps; handle
                 # only the verified fallback argument for a toast.* key.
                 raw = data[target.start_byte:target.end_byte]
@@ -186,19 +216,19 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                             ret = ret.child_by_field_name(branch)
                         else:
                             branch_values = [expand(ret.child_by_field_name(k),limit,depth+1,seen) for k in ('consequence','alternative')]
-                            if any(any(any(piece is None for piece in parts) for parts,_ in branch) for branch in branch_values):
+                            if any(not isinstance(piece, str) for branch in branch_values for parts,_ in branch for piece in parts):
                                 result.append(([None], {}))
                                 continue
                     result.extend(expand(ret,limit,depth+1,seen))
                 if result and len(result) <= MAX_VARIANTS:
                     return result
-        return [([None], {})]
+        return [([node], {})]
 
     def emit(node, at):
         for parts, _ in expand(node,at):
             text, slots = [], []
             for part in parts:
-                if part is None:
+                if not isinstance(part, str):
                     token = '{%d}' % len(slots);slots.append(token);text.append(token)
                 else:
                     text.append(part)
@@ -208,6 +238,8 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                     or (len(slots) == 1 and value.startswith('{0} ') and len(fixed.strip()) < 24)
                     or value.rstrip().endswith(':')):
                 continue
+            if slots and observe:
+                observe(value, [p for p in parts if not isinstance(p, str)])
             record(dest,value,f'{screen} • indirect notification',f'renderer/{screen}/indirect notification',tuple(slots),2,preserve_existing=True)
 
     def fields(obj):

@@ -31,3 +31,119 @@ function calendarLabel(value, kind) {
   return rule.replace(/\{(\d+)\}/g, (whole, i) => parts[+i] ?? whole);
 }
 '''
+
+
+def planner_labels(screen, root, data, walk, name, literal):
+    """Static labels belonging to real planner suggestion or plan-entry shapes."""
+    if screen not in {'Main game', 'PracticeDashboard', 'CaseWorkspaceView'}: return set()
+    result=set()
+    def choices(node):
+        if node is None:return
+        if node.type == 'string':
+            val=literal(node,data)
+            if val and not val[1] and 2<=len(val[0])<=120:result.add(val[0])
+        elif node.type == 'ternary_expression':
+            choices(node.child_by_field_name('consequence'));choices(node.child_by_field_name('alternative'))
+        elif node.type == 'parenthesized_expression' and len(node.named_children)==1:
+            choices(node.named_children[0])
+    for node in walk(root):
+        if node.type!='object':continue
+        fields={name(p.child_by_field_name('key'),data):p.child_by_field_name('value') for p in node.named_children if p.type=='pair'}
+        if {'id','title','detail','action','consequence'}<=fields.keys():
+            args=node.parent;call=args.parent if args is not None and args.type=='arguments' else None
+            fn=call.child_by_field_name('function') if call is not None and call.type=='call_expression' else None
+            if fn is not None and fn.type=='member_expression' and name(fn.child_by_field_name('property'),data)=='push':
+                choices(fields['title'])
+        elif {'taskType','plannedHours','label'}<=fields.keys():
+            parent=node.parent
+            if parent is not None and parent.type=='pair' and name(parent.child_by_field_name('key'),data)=='entry':
+                choices(fields['label'])
+    return result
+
+
+def planner_label_rules(translated, labels):
+    found={}
+    for item,text in translated:
+        if not item.expanded and item.source in labels:found.setdefault(item.source,set()).add(text)
+    return [(source,next(iter(text))) for source,text in sorted(found.items()) if len(text)==1]
+
+
+def _weekly_range(data):
+    import game
+    try:
+        root = game._parse(data, 'calendar-week.js').root_node
+    except ValueError:
+        return None
+    matches=[]
+    for node in game._walk(root):
+        if node.type != 'pair' or game._name(node.child_by_field_name('key'), data) != 'data-testid': continue
+        value = node.child_by_field_name('value')
+        if value is None or game._literal(value, data) != ('week-calendar-list', ()): continue
+        parent=node.parent
+        while parent is not None and parent.type not in {'ternary_expression','program'}:
+            parent=parent.parent
+        if parent is None or parent.type != 'ternary_expression' or parent.end_byte-parent.start_byte > 10000: continue
+        text=data[parent.start_byte:parent.end_byte]
+        if (text.count(b'Weekly schedule overview') == 2 and text.count(b'.deadlines.map(') == 2
+                and text.count(b'role:"list"') == 2):
+            matches.append((parent.start_byte,parent.end_byte))
+    return matches[0] if len(matches)==1 else None
+
+
+def _disjoint(changes):
+    intervals=sorted(changes)
+    return not any(left[1] > right[0] for left,right in zip(intervals,intervals[1:]))
+
+
+def patch(data, path):
+    import re
+    if not re.search(r'(?:^|/)PracticeDashboard-[\w-]+\.js$',path):return data
+    specs=[
+      (rb'title:`\$\{(?P<fn>[\w$]+)\((?P<row>[\w$]+)\.type\)\} \xe2\x80\x94 \$\{(?P=row)\.caseNumber\}`', 'title'),
+      (rb'"aria-label":`\$\{(?P<fn>[\w$]+)\((?P<row>[\w$]+)\.type\)\}, \$\{(?P=row)\.caseNumber\}`', 'aria'),
+      (rb'children:\[(?P<fn>[\w$]+)\((?P<row>[\w$]+)\.type\),(?P=row)\.caseNumber\?` \xe2\x80\x94 \$\{(?P=row)\.caseNumber\}`:""\]', 'detail'),
+    ]
+    changes=[]
+    for pattern,kind in specs:
+        found=list(re.finditer(pattern,data))
+        if len(found)!=1:continue
+        m=found[0];row=m.group('row');typ=m.group('fn')+b'('+row+b'.type)';label=row+b'.caseNumber'
+        lt=b'__aatCalendarType('+typ+b','+row+b')';ll=b'__aatCalendarTask('+label+b','+row+b')'
+        if kind=='title':replacement=b'title:`${'+lt+b'} \xe2\x80\x94 ${'+ll+b'}`'
+        elif kind=='aria':replacement=b'"aria-label":`${'+lt+b'}, ${'+ll+b'}`'
+        else:replacement=b'children:['+lt+b','+label+b'?` \xe2\x80\x94 ${'+ll+b'}`:""]'
+        changes.append((m.start(),m.end(),replacement))
+    # The unique two-layout calendar ternary is identified structurally.
+    weekly = _weekly_range(data)
+    if weekly is not None:
+        begin,end=weekly
+        segment=data[begin:end]
+        weekly_changes=[]
+        for pattern in (rb'(?<![\w$])children:(?P<fn>[\w$]+)\((?P<row>[\w$]+)\.type\)(?=[,}])',rb'(?<![\w$])title:(?P<fn>[\w$]+)\((?P<row>[\w$]+)\.type\)(?=[,}])',rb'(?<![\w$])(?P<attr>title|children):(?P<row>[\w$]+)\.caseNumber(?=[,}])'):
+            for m in re.finditer(pattern,segment):
+                row=m.group('row');groups=m.groupdict()
+                if groups.get('fn'):
+                    val=groups['fn']+b'('+row+b'.type)';rep=m.group(0).split(b':',1)[0]+b':__aatCalendarType('+val+b','+row+b')'
+                else:rep=groups['attr']+b':__aatCalendarTask('+row+b'.caseNumber,'+row+b')'
+                weekly_changes.append((begin+m.start(),begin+m.end(),rep))
+        if len(weekly_changes)==6:
+            changes.extend(weekly_changes)
+    if not changes:return data
+    if not _disjoint(changes):return data
+    for start,end,rep in sorted(changes,reverse=True):data=data[:start]+rep+data[end:]
+    return b'import {calendarTaskType as __aatCalendarType,calendarTaskLabel as __aatCalendarTask} from "./attorney-adventure-localization.js";\n'+data
+
+RENDERER += r'''
+const calendarPlannerLabels = new Map(localization.calendarPlannerLabels || []);
+function calendarPlannerRecord(record) {
+  return record && typeof record.id === 'string' && record.id.startsWith('plan-');
+}
+function calendarTaskType(value, record) {
+  if (!calendarPlannerRecord(record) || typeof value !== 'string') return value;
+  return plannerActions.get(value.toLowerCase()) ?? exact.get(value) ?? value;
+}
+function calendarTaskLabel(value, record) {
+  if (!calendarPlannerRecord(record) || typeof value !== 'string') return value;
+  return calendarPlannerLabels.get(value) ?? value;
+}
+'''

@@ -62,8 +62,8 @@ def _run(project, config, force, cancel, progress, details):
             rows = [dict(x) for x in project.entries if x['id'] in only and not x['locked'] and (force or not x['translation'])]
             if not rows:
                 return '没有需要翻译的条目。'
-            from backend import _translation_batches
-            groups = list(_translation_batches(project.scan, rows, config))
+            from backend import _charge_context, _translation_batches
+            groups = list(_translation_batches(project.scan, _charge_context(project, rows), config))
             saved = {}
             requests = []
             for group, settings in groups:
@@ -155,7 +155,7 @@ def _run(project, config, force, cancel, progress, details):
         entries = [project.by_id[item['id']] for item in items if item['id'] in project.by_id and project.by_id[item['id']]['source'] == item['source']]
         try:
             result = engine._partial_llm_result(provider, response.get('body'), entries, 'translations',
-                lambda entry, item, ordinal: engine._validated_translation(entry, item.get('translation'), ordinal))
+                lambda entry, item, ordinal: engine._validated_translation(entry, item.get('translation'), ordinal, target=project.target))
         except (ValueError, TypeError, AttributeError, KeyError):
             continue
         baselines = {item['id']: item['translation'] for item in items}

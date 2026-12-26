@@ -4,14 +4,28 @@ import game
 
 
 class ChargePatchTests(unittest.TestCase):
+    def test_severity_requires_complete_unambiguous_exact_name(self):
+        rows = [dict(name='A', severity='MISDEMEANOR'), dict(name='A', severity='MISDEMEANOR'),
+                dict(name='B', severity='FELONY'), dict(name='B', severity='MISDEMEANOR'),
+                dict(name='C', severity='FELONY'), dict(name='C', severity=''),
+                dict(name='D', severity='UNKNOWN'), dict(name='a', severity='FELONY')]
+        self.assertEqual(charge_patch.severities(rows), {'A': 'MISDEMEANOR', 'a': 'FELONY'})
+        row = {'id': 'abc', 'name': 'A', 'severity': 'MISDEMEANOR'}
+        entry = {'source': 'A', 'key': 'renderer/Main game/game data abc/name'}
+        self.assertEqual(charge_patch.severity_for_entry(entry, [row]), 'MISDEMEANOR')
+        self.assertIsNone(charge_patch.severity_for_entry(dict(entry, key='renderer/Main game/game data other/name'), [row]))
+        self.assertIsNone(charge_patch.severity_for_entry(dict(entry, source='B'), [row]))
+        self.assertIsNone(charge_patch.severity_for_entry(entry, [row, dict(row, severity='FELONY')]))
+
     def test_extract_structured_catalog(self):
         entries = [f'x{i}:{{id:"x{i}",name:"Offense {i}"}}' for i in range(29)]
-        entries += ['dui:{id:"dui",name:"Driving Under the Influence",altNames:["DUI"]}',
+        entries += ['dui:{id:"dui",name:"Driving Under the Influence",altNames:["DUI"],severity:"MISDEMEANOR"}',
                     'drugs:{id:"possession_controlled_substance",name:"Possession of a Controlled Substance"}']
         data = ('const catalog={' + ','.join(entries) + '};').encode()
         rows = charge_patch.catalog(game._parse(data,'sample').root_node,data,game._walk,game._name,game._literal)
         self.assertEqual(len(rows),31)
         self.assertEqual(next(x for x in rows if x['id']=='dui')['aliases'],['DUI'])
+        self.assertEqual(charge_patch.severities(rows)['Driving Under the Influence'], 'MISDEMEANOR')
 
     def test_referral_and_offer_patch_preserve_raw_state(self):
         samples = [

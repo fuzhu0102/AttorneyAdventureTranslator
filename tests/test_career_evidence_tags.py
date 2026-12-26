@@ -15,6 +15,32 @@ class EvidenceTagTests(unittest.TestCase):
         self.assertIn(b'value:m,children:__aatEvidenceType(Es(m))',patched)
         self.assertEqual(tags.patch(site.replace(b'MISC',b'OTHER'),'release/build/assets/CaseWorkspaceView-Abcd1234.js'),site.replace(b'MISC',b'OTHER'))
 
+    def test_brady_patch_is_bound_to_panel_and_button_labels(self):
+        table = b','.join(b'{value:"' + k.encode() + b'",label:"' + v.encode() + b'"}' for k,v in tags.BRADY_LABELS.items())
+        site = b'''"brady-ledger-panel";p?.type&&e.jsx("div",{className:"text-xs uppercase tracking-wider text-slate-500 mt-0.5",children:p.type})]}),e.jsx("div",{className:`text-xs font-bold uppercase tracking-wide ${tl(o.category)}`,children:o.category})'''
+        data=table+site
+        out=tags.patch(data,'release/build/assets/CaseWorkspaceView-Abcd1234.js')
+        self.assertIn(b'children:__aatBradyType(p.type)',out)
+        self.assertIn(b'children:__aatBradyCategory(o.category)',out)
+        self.assertEqual(tags.patch(data.replace(b'brady-ledger-panel',b'other'), 'release/build/assets/CaseWorkspaceView-Abcd1234.js'),data.replace(b'brady-ledger-panel',b'other'))
+        self.assertEqual(tags.patch(data+site,'release/build/assets/CaseWorkspaceView-Abcd1234.js'),data+site)
+        self.assertEqual(tags.patch(data,'release/build/assets/Other-Abcd1234.js'),data)
+
+    @unittest.skipUnless(shutil.which('node'),'Node required')
+    def test_brady_values_use_evidence_and_button_translations_only(self):
+        witness=game._Candidate('witness','Career • evidence tag display',tags.KEY,(),2,1)
+        financial=game._Candidate('financial','Career • evidence tag display',tags.KEY,(),2,1)
+        label=game._Candidate('Impeachment (Giglio)','button','renderer/CaseWorkspaceView/game data/label',(),2,1)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d); (p/'package.json').write_text('{"type":"module"}')
+            (p/'v.js').write_text('export const j={jsx:(t,p)=>p,jsxs:(t,p)=>p};')
+            (p/'f.js').write_bytes(game._localization('./v.js',[(witness,'证人'),(financial,'财务'),(label,'弹劾证人')],dynamic_sources={'evidence_type':{'Witness','Financial'}}))
+            (p/'t.mjs').write_text('''import assert from 'node:assert/strict'; import {bradyType,bradyCategory,localize} from './f.js';
+assert.equal(bradyType('WITNESS'),'证人'); assert.equal(bradyType('witness'),'证人'); assert.equal(bradyType('FINANCIAL'),'财务'); assert.equal(bradyType('financial'),'财务'); assert.equal(bradyType('UNKNOWN'),'UNKNOWN');
+assert.equal(bradyCategory('impeachment'),'弹劾证人'); assert.equal(bradyCategory('other'),'other');
+assert.equal(localize('impeachment'),'impeachment');''',encoding='utf8')
+            subprocess.run(['node',str(p/'t.mjs')],check=True)
+
     def test_extraction_follows_generator_and_verified_table(self):
         text='''const pool={A:[{tags:["digital","video"],options:["clip"]}],B:[{tags:["false_tag"]}]};
         function build(e,n,sink){const a=[["weapon","scene"]],extra={x:[["witness","statement"]]},s=a.concat(extra[e]??[]);s.push(["crypto","ledger"]);const r=pool[e];for(let i=0;i<2;i++){const v=r?.filter(x=>x.options.some(y=>y));const y=v?v[0]:null,g=y?y.tags:s[0];sink.push({id:1,description:"x",tags:g,quality:1,discovered:true,hidden:false,source:"police"})}}'''

@@ -28,3 +28,18 @@ class ControlUsageTests(unittest.TestCase):
         result, = self.hints('onClick:()=>send({offerId:item.offerId}),children:"Withdraw"')
         self.assertIn("plea offer", result)
         self.assertFalse(self.hints('onClick:()=>send({caseId:item.caseId}),children:"Withdraw"'))
+
+    def test_navigation_requires_matching_existing_record_identifier(self):
+        result, = self.hints('onClick:()=>N(g),"data-testid":`contact-open-${g}`,children:"Open case"')
+        self.assertEqual(result, 'Navigation to an existing record or view. No new matter is created or started.')
+        result, = self.hints('onClick:()=>show(rowId),"data-testid":`client-open-${rowId}`,children:"View"')
+        self.assertIn('existing record', result)
+        for props in (
+            'onClick:()=>create(),"data-testid":`case-create-${id}`,children:"Open case"',
+            'onClick:()=>startNegotiation(id),"data-testid":`offer-start-${id}`,children:"Open negotiation"',
+            'onClick:()=>setStatus(id),"data-testid":`case-open-${id}`,children:"Open"',
+            'onClick:()=>N(other),"data-testid":`contact-open-${id}`,children:"Open case"',
+            'onClick:()=>N(id,true),"data-testid":`contact-open-${id}`,children:"Open case"',
+            'children:e.caseNumber||e.title||"Open case"',
+        ):
+            self.assertFalse(self.hints(props), props)

@@ -15,8 +15,8 @@ class CareerFacadeTests(unittest.TestCase):
             (p/'t.mjs').write_text('''import assert from 'node:assert/strict';import {j,localize} from './f.js';
 const a=j.jsx('dd',{'data-aat-career-display':'charges',children:'Theft, Unknown',title:'Theft'});
 assert.equal(a.children,'盗窃、Unknown');assert.equal(a.title,'盗窃');assert.equal(a['data-aat-career-display'],undefined);
-assert.equal(localize('State of Blorshington v. Jane Doe'),'布州诉Jane Doe');
-assert.equal(localize('State of Blorshington v. Doe, Jane'),'布州诉Doe, Jane');
+assert.equal(localize('State of Blorshington v. Jane Doe'),'布州诉 Jane Doe');
+assert.equal(localize('State of Blorshington v. Doe, Jane'),'布州诉 Doe, Jane');
 assert.equal(localize('State v. Smith, 123 Wn.2d 456'),'State v. Smith, 123 Wn.2d 456');
 assert.equal(j.jsx('input',{'data-aat-career-display':'charges',value:'Theft'}).value,'Theft');''',encoding='utf8')
             subprocess.run(['node',str(p/'t.mjs')],check=True)

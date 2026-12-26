@@ -28,10 +28,34 @@ def catalog(root, data, walk, name, literal):
             aliases = fields.get('altNames')
             result.append({'id': string('id'), 'name': string('name'),
                            'aliases': [literal(x, data)[0] for x in aliases.named_children if x.type == 'string'] if aliases is not None and aliases.type == 'array' else [],
-                           'aliasOf': string('aliasOf')})
+                           'aliasOf': string('aliasOf'), 'severity': string('severity')})
         if len(result) >= 30 and any(x['id'] == 'dui' for x in result) and any(x['id'] == 'possession_controlled_substance' for x in result):
             tables.append(result)
     return tables[0] if len(tables) == 1 else []
+
+
+def severities(catalog):
+    """Return only exact names whose every record has the same recognized severity."""
+    allowed = {'FELONY', 'MISDEMEANOR'}
+    grouped = {}
+    for item in catalog:
+        name, severity = item.get('name'), item.get('severity')
+        if isinstance(name, str) and name:
+            grouped.setdefault(name, set()).add(severity if severity in allowed else None)
+    return {name: next(iter(values)) for name, values in grouped.items()
+            if len(values) == 1 and None not in values}
+
+
+def severity_for_entry(entry, catalog, known=None):
+    name, key = entry.get('source'), entry.get('key')
+    known = severities(catalog) if known is None else known
+    if name not in known:
+        return None
+    if key == 'renderer/charge catalog/name':
+        return known[name]
+    matches = [item for item in catalog if item.get('name') == name
+               and key == 'renderer/Main game/game data ' + str(item.get('id', '')) + '/name']
+    return known[name] if len(matches) == 1 else None
 
 
 def patch(data, path, parse, walk, name, raw, jsx_imports, jsx_parts, facade):

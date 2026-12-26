@@ -426,6 +426,27 @@ def _check(entry, text):
         raise ValueError("译文的变量占位符与原文不一致。请核对 {0} 等标记。")
 
 
+def _charge_context(project, pending, *, review=False):
+    """Reuse unambiguous, already translated labels in related prose."""
+    catalog = getattr(project.scan, '_charge_catalog', None)
+    if not pending:
+        return pending
+    import charge_references
+    entries = getattr(project, 'entries', [])
+    refs = charge_references.build(catalog, entries, pending) if catalog else {}
+    from tutorial_references import build
+    menus = build(entries, pending)
+    from evidence_references import build as build_legal_labels
+    legal = build_legal_labels(entries, pending, review=review)
+    if refs:
+        pending = [dict(e, charge_labels=refs[e['id']]) if e['id'] in refs else e for e in pending]
+    if menus:
+        pending = [dict(e, ui_labels=menus[e['id']]) if e['id'] in menus else e for e in pending]
+    if legal:
+        pending = [dict(e, legal_labels=legal[e['id']]) if e['id'] in legal else e for e in pending]
+    return pending
+
+
 def _translation_batches(scanned, pending, config, *, review=False):
     limit = max(1, min(100, int(config.get("batch_size", 12))))
     depth = max(0, min(30, int(config.get("context_depth", 4)))) if config.get("mode") == "context" else 0
@@ -802,7 +823,7 @@ class Project:
         self.unfinished_ids.update(x["id"] for x in pending)
         config = dict(config, accept_partial_results=True)
         return _run_batches(
-            _translation_batches(self.scan, pending, config),
+            _translation_batches(self.scan, _charge_context(self, pending), config),
             lambda batch, settings: engine.translate(batch, self.target, settings, cancel),
             lambda batch, result, settings: self._commit([(key, text, False) for key, text in result.items()]),
             config, cancel, progress, total=len(pending),
@@ -869,7 +890,7 @@ class Project:
         if not pending:
             return "没有可复核的现有译文。"
         return _run_batches(
-            _review_batches(self.scan, pending, config),
+            _review_batches(self.scan, _charge_context(self, pending, review=True), config),
             lambda batch, settings: engine.review(batch, self.target, settings, cancel),
             self._save_reviews, config, cancel, progress, total=len(pending), review=True,
         )
@@ -935,10 +956,9 @@ class Project:
         for key, text in translations.items():
             _check(self.by_id[key], text)
         path.unlink(missing_ok=True)
-        if self.collect_runtime:
-            count = game.build(self.scan, translations, self.target, str(path), collect_runtime=True)
-        else:
-            count = game.build(self.scan, translations, self.target, str(path))
+        locked_ids = {entry['id'] for entry in self.entries if entry.get('locked')}
+        count = game.build(self.scan, translations, self.target, str(path),
+                           collect_runtime=self.collect_runtime, locked_ids=locked_ids)
         if not count or not path.stat().st_size:
             raise ValueError("未能写入任何译文。")
         return count

@@ -39,6 +39,12 @@ def patch(data, path):
 
 RENDERER = r'''
 let careerDisplayExactIndex, careerDisplaySeverityIndex, careerDisplayTerms;
+function careerCaptionSpacing(value) {
+  if (!/^zh(?:-|$)/i.test(localization.targetLocale || '')) return value;
+  const cjk='[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]';
+  return value.replace(new RegExp('(\\p{Script=Latin})('+cjk+')','gu'),'$1 $2')
+    .replace(new RegExp('('+cjk+')(\\p{Script=Latin})','gu'),'$1 $2');
+}
 function careerDisplayProps(tag, props, localizedChildren=props?.children) {
   const kind=props?.['data-aat-career-display'];
   if (!kind) return undefined;
@@ -125,7 +131,7 @@ function careerDisplayProps(tag, props, localizedChildren=props?.children) {
     const match=/^(State of Blorshington v\. )([^\r\n]{1,160})$/.exec(original);
     const rules=localization.careerCaptionRules || [];
     if(match && rules.length===1 && typeof rules[0]==='string' && (rules[0].match(/\{0\}/g)||[]).length===1)
-      clean.children=rules[0].replace('{0}',()=>match[2]);
+      clean.children=careerCaptionSpacing(rules[0].replace('{0}',()=>match[2]));
   }
   return clean;
 }

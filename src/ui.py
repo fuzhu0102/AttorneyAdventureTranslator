@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 import backend
 import engine
+import glossary_file
 import messages
 from ui_language import ENGLISH, HELP, flag_icon, help_text, set_language, tr
 from version import APP_VERSION
@@ -1567,7 +1568,8 @@ class Window(QMainWindow):
 
         glossary, layout = card(tr("术语表"), tr("每行填写一组原词和译法，例如 Phoenix Wright = 成步堂龙一。"))
         title = layout.takeAt(0).widget()
-        layout.insertLayout(0, row(with_help(title, "术语表"), 1))
+        self.import_glossary_button = button(tr("导入术语表"), self.import_glossary)
+        layout.insertLayout(0, row(with_help(title, "术语表"), 1, with_help(self.import_glossary_button, "导入术语表")))
         self.glossary = QPlainTextEdit()
         self.glossary.setAccessibleName(tr("术语表"))
         self.glossary.setPlaceholderText(tr("原文术语 = 统一译法"))
@@ -2361,6 +2363,36 @@ class Window(QMainWindow):
         self._progress_state = (message, backend_text, values)
         display = messages.localize(message, self.ui_language) if backend_text else tr(message, **values)
         self.progress_message.setText(display)
+
+    def import_glossary(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("导入术语表"), "", tr("术语文件 (*.csv *.tsv *.txt)"), options=QFileDialog.Option.DontUseNativeDialog)
+        if not path:
+            return
+        try:
+            result = glossary_file.merge(self.glossary.toPlainText(), glossary_file.read(path))
+        except (OSError, glossary_file.GlossaryError) as error:
+            english = self.ui_language == 'en'
+            if isinstance(error, glossary_file.GlossaryError):
+                labels = {
+                    'invalid_row': ('格式错误：需要两列或一行一组原文 = 译文。', 'Invalid row: expected two columns or source = translation.'),
+                    'conflict': ('文件中同一原文有不同译文。', 'The file assigns different translations to the same source.'),
+                    'existing_conflict': ('与现有术语冲突，请先检查并手动处理。', 'Conflicts with an existing term; resolve it manually first.'),
+                    'encoding': ('请使用 UTF-8 编码。', 'Use UTF-8 encoding.'),
+                    'format': ('请选择 CSV、TSV 或 TXT 文件。', 'Choose a CSV, TSV or TXT file.'),
+                    'file_too_large': ('文件超过 1 MiB。', 'The file exceeds 1 MiB.'),
+                    'too_many_rows': ('文件超过 5000 条。', 'The file exceeds 5,000 entries.'),
+                    'text_too_large': ('合并后超过 20000 字符。', 'The merged glossary exceeds 20,000 characters.'),
+                    'empty': ('文件没有可导入的术语。', 'The file contains no terms.'),
+                }
+                message = labels[error.code][int(english)]
+                if error.line:
+                    message += (f' Line {error.line}.' if english else f' 第 {error.line} 行。')
+            else:
+                message = 'Could not read the file.' if english else '无法读取文件。'
+            offer_error(self, tr("导入术语表"), message)
+            return
+        if result != self.glossary.toPlainText():
+            self.glossary.setPlainText(result)
 
     def start_job(self, name: str, action: Callable, done: Callable, *, report_error: bool = True) -> None:
         if self._worker is not None:

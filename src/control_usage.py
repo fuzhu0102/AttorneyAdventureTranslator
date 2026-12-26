@@ -4,6 +4,14 @@ import re
 
 def _purpose(tag, props, text):
     action = props.get("onClick", b"")
+    # A navigation test id and the argument to the click handler must refer
+    # to the same existing record identifier. A label alone proves nothing.
+    testid = props.get("data-testid", b"")
+    record = re.fullmatch(rb"`[a-z][a-z0-9-]*-open-\$\{([\w$]+)\}`", testid, re.I)
+    if record and (tag == "button" or props.get("type") in {b'"button"', b"'button'"}):
+        ident = re.escape(record.group(1))
+        if re.fullmatch(rb"\(\)\s*=>\s*(?:[a-zA-Z_$]{1,2}|navigate|open|show|view|select)\(\s*" + ident + rb"\s*\)", action):
+            return "Navigation to an existing record or view. No new matter is created or started."
     if "data-opens-case-tab" in props and action:
         return "Navigation button opening a tab in the current case."
     if action and re.search(rb"\bofferId\s*:\s*[\w$]+\.offerId\b", action):

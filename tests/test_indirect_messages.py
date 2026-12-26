@@ -11,6 +11,23 @@ function appeal(){const emit=x=>writer(state,{id:1,type:"event",message:x});emit
 const unrelated={type:"event",message:"Hidden static."};'''
 
 class IndirectMessagesTests(unittest.TestCase):
+    def test_joined_appeal_grounds_follow_the_returned_list(self):
+        data = b'''function grant(flag) {
+            const a=[], b=[];
+            if(flag)a.push("conflict of authority");
+            b.push("internal value");
+            a.push("divided panel below (dissent noted)");
+            return {grantChance:0.20, grounds:a};
+        }
+        const display = x => x.grounds.join("; ");
+        function other(){const a=[];a.push("not a ground");}'''
+        rows = {}
+        indirect_messages.collect('Main game', game._parse(data, 'appeal.js').root_node, data,
+                                  game._walk, game._name, game._literal, game._decode_segment,
+                                  game._scope, game._record, rows)
+        self.assertEqual({row.source for row in rows.values()},
+                         {'conflict of authority', 'divided panel below (dissent noted)'})
+
     def test_verified_indirect_branches_and_wrapper(self):
         rows={};indirect_messages.collect('Main game',game._parse(DATA,'fixture').root_node,DATA,game._walk,game._name,game._literal,game._decode_segment,game._scope,game._record,rows)
         sources={x.source for x in rows.values()}

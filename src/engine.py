@@ -20,7 +20,12 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from messages import DEFAULT_REVIEW_PROMPT_EN, LEGACY_DEFAULT_REVIEW_PROMPT_EN, V016_REVIEW_PROMPT_EN
 import chatgpt_plan
+import field_semantics
 import field_usage
+import translation_checks
+import context_terms
+import proper_names
+import glossary_file
 import prompt_legacy_v017
 
 
@@ -464,22 +469,53 @@ def _validate(entries):
         seen.add(entry["id"])
 
 
-def _validate_result(entries, result):
+def _validate_result(entries, result, *, restore_names=True, target=None):
     if list(result) != [entry["id"] for entry in entries]:
         raise TranslationError("译文的条目 ID、数量或顺序与本批次不一致。")
     for ordinal, entry in enumerate(entries, 1):
         key = entry["id"]
-        result[key] = _validated_translation(entry, result[key], ordinal)
+        result[key] = _validated_translation(entry, result[key], ordinal, restore_names=restore_names, target=target)
     return result
 
 
-def _validated_translation(entry, translation, ordinal):
+def _validate_place_names(source, translation, ordinal, *, current=False):
+    missing, extra = proper_names.name_count_difference(source, translation)
+    if missing or extra:
+        label = "现有译文" if current else "译文"
+        suffix = "；请返回完整修订译文" if current else ""
+        raise TranslationError(f"第 {ordinal} 项的{label}地名及次数与原文不一致；缺少 {json.dumps(missing, ensure_ascii=False)}，多出 {json.dumps(extra, ensure_ascii=False)}{suffix}。")
+    missing_numbers = proper_names.missing_street_numbers(source, translation)
+    if missing_numbers:
+        label = "现有译文" if current else "译文"
+        raise TranslationError(f"第 {ordinal} 项的{label}缺少街道门牌号 {json.dumps(missing_numbers, ensure_ascii=False)}；请保留完整门牌数字。")
+
+
+def _validate_court_name_fallback(source, translation, ordinal, target):
+    if (isinstance(target, str) and target.lower().replace('_', '-').startswith('zh')
+            and proper_names.find_names(source)
+            and re.search(r'\b(?:County|District|Municipal|Superior)\s+Court\b', source, re.I)
+            and not re.search(r'[\u3400-\u9fff]', translation)
+            and re.sub(r'\s+', '', source).casefold() == re.sub(r'\s+', '', translation).casefold()):
+        raise TranslationError(f"第 {ordinal} 项：仅保留地名，仍须翻译法院等机构通名，禁止整条退回英文。")
+
+
+def _validated_translation(entry, translation, ordinal, *, restore_names=True, target=None):
     source = entry["source"]
     if not isinstance(translation, str) or "\0" in translation or (source.strip() and not translation.strip()):
         raise TranslationError(f"第 {ordinal} 项的译文为空或格式无效。")
+    if restore_names:
+        try:
+            translation = proper_names.restore(translation, proper_names.mask_plan(entry))
+        except ValueError:
+            raise TranslationError(f"第 {ordinal} 项包含无效的地名占位符。") from None
     pattern = _placeholder_pattern(entry)
     if Counter(pattern.findall(source)) != Counter(pattern.findall(translation)):
         raise TranslationError(f"第 {ordinal} 项的译文占位符与原文不一致。")
+    _validate_court_name_fallback(source, translation, ordinal, target)
+    _validate_place_names(source, translation, ordinal)
+    conflict = translation_checks.validate(source, translation, target, entry.get('slot_meanings'))
+    if conflict:
+        raise TranslationError(f"第 {ordinal} 项：{conflict}")
     if source.strip():
         leading = source[:len(source) - len(source.lstrip())]
         trailing = source[len(source.rstrip()):]
@@ -492,7 +528,8 @@ def _encode_markers(entry, xml):
     fragments = []
     source = entry["source"]
     position = 0
-    for match in _placeholder_pattern(entry).finditer(source):
+    pattern = re.compile(_placeholder_pattern(entry).pattern + "|" + proper_names.MATCH_EXPRESSION)
+    for match in pattern.finditer(source):
         marker_id = len(markers)
         fragments.append(escape(source[position:match.start()], quote=False))
         if xml:
@@ -598,7 +635,7 @@ def _traditional_request(provider, config, source, target, texts, markup, cancel
 def _traditional_translate(provider, entries, target, config, cancel):
     source = _source_language(config)
     xml = provider.startswith("DeepL")
-    markup = any(_placeholder_pattern(entry).search(entry["source"]) for entry in entries)
+    markup = any(_placeholder_pattern(entry).search(entry["source"]) or proper_names.find_names(entry["source"]) for entry in entries)
     encoded = [_encode_markers(entry, xml) if markup else (entry["source"], []) for entry in entries]
     translated = []
     for chunk in _traditional_chunks(provider, encoded):
@@ -610,7 +647,7 @@ def _traditional_translate(provider, entries, target, config, cancel):
         for text, (_, markers) in zip(response, chunk, strict=True):
             translated.append(_decode_markers(text, markers, xml) if markup else text)
     result = {entry["id"]: text for entry, text in zip(entries, translated, strict=True)}
-    return _validate_result(entries, result)
+    return _validate_result(entries, result, restore_names=False, target=target)
 
 
 def _llm_text(entries, config, target, mode):
@@ -628,6 +665,8 @@ def _llm_text(entries, config, target, mode):
         compact = raw_template == '' or any(raw_template == base + suffix for base, suffix in
                     [(DEFAULT_PROMPT, zh) for zh, _ in _PRESET_SUFFIXES] +
                     [(messages.DEFAULT_PROMPT_EN, en) for _, en in _PRESET_SUFFIXES])
+    raw_glossary = _setting(config, "glossary")
+    selected_glossary = glossary_file.filter_for_sources(raw_glossary, (entry["source"] for entry in entries)) if compact else raw_glossary
     rows = []
     contexts = []
     scenes = []
@@ -637,15 +676,67 @@ def _llm_text(entries, config, target, mode):
     context_by_id = {window["id"]: window for window in config.get("batch_context", [])} if include_neighbors else {}
     for entry in entries:
         row = {"id": entry["id"], "source": entry["source"]}
+        if entry.get('event_examples') and entry.get('key') == 'renderer/CaseWorkspaceView/timeline event title':
+            row['event_body_examples'] = entry['event_examples'][:2]
+        term_senses = context_terms.senses(entry["source"], _setting(config, "glossary"), (match.span() for match in _placeholder_pattern(entry).finditer(entry["source"])), target=target, context=entry.get("context", ""), field_role=entry.get("field_role", "")) if compact else {}
+        if term_senses:
+            row["term_senses"] = term_senses
+        if compact and not selected_glossary and entry.get('legal_labels'):
+            labels = context_terms.visible_labels(entry, _placeholder_pattern(entry), entries)
+            if labels:
+                row['legal_labels'] = labels
+                row['label_usage'] = ('同类标签沿用界面名称。叙述按用途写成自然整句，保留动作对象和原文引证位置。意思已清楚就保留。'
+                                      if target.lower().replace('_', '-').startswith('zh') else
+                                      'Use these in-game labels for the same concepts. Adapt to the sentence without adding citations or outcomes.')
+        if compact and not selected_glossary and entry.get('ui_labels'):
+            row['existing_tab_labels'] = entry['ui_labels']
+        if compact and not selected_glossary and entry.get('charge_labels'):
+            row['charge_labels'] = entry['charge_labels']
+            row['charge_usage'] = ('同一罪名和级别沿用表中名称，勿添加罪类或案情。复核时只改不一致的部分。'
+                                   if target.lower().split('-')[0] == 'zh' else
+                                   'Reuse labels for the same offense and degree. Add no facts. Keep edits local.')
+        names = proper_names.find_names(entry["source"])
+        if names:
+            plan = proper_names.mask_plan(entry)
+            row["source"] = proper_names.mask_source(entry["source"], plan)
+            row["original_source"] = entry["source"]
+            row["preserve_names"] = names
+            row["place_name_markers"] = plan
+        if entry.get("action_context"):
+            row["action_context"] = entry["action_context"]
         usage = field_usage.describe(entry)
-        if usage and not compact:
+        reading = field_usage.planner_reading(entry, target) if compact else None
+        if reading:
+            row["usage"] = reading
+            # Keep the verbatim game text for comparison, including all slots.
+            # Expand only audited English constructions with ambiguous attachment.
+            clear_source = field_usage.expand_display_source(entry) if not names and not selected_glossary else None
+            if clear_source:
+                row["original_source"] = row["source"]
+                row["source"] = clear_source
+        elif usage and not compact:
             row["usage"] = usage
+        if compact and not names and not selected_glossary and not reading:
+            expanded = field_usage.clarify_legal_source(entry, target)
+            if expanded and expanded != entry["source"]:
+                row["original_source"] = row["source"]
+                row["source"] = expanded
         feedback = config.get("retry_feedback", {}).get(entry["id"])
         if feedback:
             row["retry_feedback"] = feedback
         tokens = _placeholder_pattern(entry).findall(entry["source"])
+        if names:
+            tokens = tokens + list(plan)
         if tokens:
             row["placeholders"] = tokens
+            # Bind roles to the original token, never to its translated position.
+            meanings = entry.get("slot_meanings")
+            if isinstance(meanings, dict):
+                known = {token: meanings[token] for token in tokens if meanings.get(token)}
+                if known:
+                    row["slot_meanings"] = known
+            if names:
+                row.setdefault("slot_meanings", {}).update({token: "Place name; copy this placeholder unchanged." for token in plan})
         if mode in {"context", "review", "suggestions", "hybrid"}:
             context = ({name: entry[name] for name in ("key", "context") if entry.get(name)} if not compact else {})
             window = context_by_id.get(entry["id"])
@@ -684,6 +775,72 @@ def _llm_text(entries, config, target, mode):
                 row["previous"] = previous
         if mode == "suggestions":
             row["current"] = entry["translation"]
+            check = field_semantics.review_checks(entry["source"], row["current"])
+            action = entry.get("action_context", "") if compact else ""
+            action_check = ""
+            if isinstance(action, str):
+                if action.startswith("Witness examination action label."):
+                    action_check = ("Check what the lawyer asks the witness to consider. Keep the label short; do not reveal the answer."
+                                    if _english_ui(config) else "据同一项的实际问话判断律师想让证人考虑哪种可能性。按钮保持简短，不透露答案。")
+                elif action.startswith("Result of the selected action."):
+                    action_check = ("The selected option establishes how this happened. Keep details supported by that option."
+                                    if _english_ui(config) else "已选操作能说明结果如何发生。原译有该操作明确支持的细节时，别以结果句没提到为由删改。")
+                elif action.startswith("Visible action choice label"):
+                    if "Telephone call." in action:
+                        action_check = ("Telephone control. The title and description identify an incoming call. Interpret ambiguous words in light of its cost or time. If current implies criminal allegations, revise to a natural phone action without the legal sense, parenthetical explanations or extra numbers." if _english_ui(config) else "电话选项。标题和说明共同确定这是来电，结合其费用或时间理解多义词。若 current 把来电写成了刑事指控，revise 为自然简短的电话操作，不带法律义、括注或额外数字。")
+                    else:
+                        action_check = ("Use the same option’s description and title to establish the action and cost. What would a player reading only current agree to? Revise if the object or cost differs. Do not copy adjacent numbers." if _english_ui(config) else "先用同一选项的描述和标题判断按下后实际做什么、付出什么。只读 current 会让玩家以为自己同意了什么？两者对象或代价不同就 revise，别照搬旁边的数字。")
+                elif action.startswith("Countdown showing"):
+                    action_check = ("This count falls daily. If current suggests a fixed period or total duration, revise to make the days remaining clear." if _english_ui(config) else "这里的天数每天递减。若 current 读起来像固定期限或总时长，revise 使玩家看出还剩几天。")
+                elif "Advisory discussion" in action:
+                    action_check = ("Interpret figurative language using the advice control. The player may discuss an existing matter. If current implies taking on a case, deciding it or only a physical gesture, revise to convey the invitation naturally." if _english_ui(config) else "结合咨询按钮理解比喻。译文应传达可以商量手头的事项。若变成受理案件、替人决定或只描述动作姿态，revise 为自然的交流用语。")
+            term_check = context_terms.review_check(term_senses, row["current"], target) if compact else ""
+            extra_check = ""
+            if compact and isinstance(target, str) and target.lower().replace('_', '-').startswith('zh'):
+                if isinstance(usage, str) and 'bank account name' in usage:
+                    extra_check = 'The adjacent money is the balance in a named bank account. If current means a process, verification or money saved on a purchase, revise to name the account.'
+                label = entry['source'].strip(' .·')
+                words = label.split()
+                if (entry.get('key', '').endswith('/children') and 1 <= len(words) <= 4
+                        and re.fullmatch(r'[A-Za-z]+(?:[ .]+[A-Za-z]+)*', label)
+                        and all(w.islower() for w in words[1:])
+                        and (words[0].islower() or (words[0][:1].isupper() and words[0][1:].islower()))
+                        and not proper_names.find_names(entry['source'])
+                        and re.sub(r'\s+', '', entry['source']) == re.sub(r'\s+', '', row['current'])):
+                    extra_check += ' Text is unchanged. Translate ordinary UI words and preserve delimiters and spacing. Retain names and abbreviations.'
+            residue_check = ""
+            if compact and isinstance(target, str) and target.lower().replace('_', '-').startswith('zh'):
+                import review_residue
+                residues = review_residue.candidates(entry['source'], row['current'])
+                if review_residue.borrowed_date(entry['source'], row['current'], context_by_id.get(entry['id'])):
+                    extra_check += (" A date in current appears only in a neighboring reference. Remove facts copied from that reference unless supported by source."
+                                    if _english_ui(config) else " 译文中的年月出现在邻条。核实本条原文，去掉从邻条带入且本条没有的日期或名称。")
+                if residues:
+                    details = '、'.join(residues)
+                    residue_check = (f"Check residual ordinary English or translator notes: {details}. Replace only the untranslated words or remove an added note. Keep the surrounding facts, comparisons and testimony unchanged. Retain names, citations, code, input examples and terms already explained in Chinese." if _english_ui(config) else f"核对残留的普通英文或译者附注：{details}。仅替换漏译词或移除擅加的解释，保留其余事实、比较方向和证词原意。保留专名、引文、代码、输入示例和已有中文解释的原词。")
+                if (isinstance(usage, str) and 'one named defendant' in usage
+                        and re.search(r'\bthey\b', entry['source'], re.I)
+                        and re.search(r'(?:他|她|被告)们', row['current'])):
+                    extra_check += (" Singular they refers to one defendant. Revise the plural without guessing gender."
+                                    if _english_ui(config) else " 此处只有一名被告。修正复数指代，省略代词或用身份称呼，不猜性别。")
+            if check or action_check or term_check or extra_check or residue_check:
+                row["review_check"] = " ".join(part for part in (check, action_check, term_check, extra_check, residue_check) if part)
+            if names:
+                missing, extra = proper_names.name_count_difference(entry["source"], row["current"])
+                if missing or extra:
+                    row["place_name_review_instruction"] = "Original place names are mandatory. current violates this rule. Use revise and copy the protected placeholders."
+                else:
+                    row["current"] = proper_names.mask_matching_text(row["current"], plan)
+        if compact:
+            import meaning_cues
+            meaning_cues.apply(row, entry, review=mode == "suggestions",
+                               chinese=target.lower().replace('_', '-').startswith('zh'),
+                               glossary=selected_glossary)
+            if mode == "suggestions":
+                conflict = translation_checks.validate(entry['source'], entry['translation'], target, entry.get('slot_meanings'))
+                if conflict and not (conflict.startswith('{') and conflict.partition(' ')[0] in row.get('review_check', '')):
+                    row['review_check'] = (row.get('review_check', '') + ' ' + conflict +
+                                           ' 仅纠正该问题，保留其余正确内容。').strip()
         rows.append(row)
     if mode == "suggestions":
         default = DEFAULT_REVIEW_PROMPT_EN if _english_ui(config) else DEFAULT_REVIEW_PROMPT
@@ -706,7 +863,7 @@ def _llm_text(entries, config, target, mode):
             grouped = {'scene': {}, 'detail': {}, 'relation': {}, 'usage': {}}
             rows_by_id = {row['id']: row for row in rows}
             for entry in entries:
-                usage = field_usage.describe(entry)
+                usage = None if rows_by_id[entry['id']].get('usage') else field_usage.describe(entry)
                 scene = entry.get('scene') or entry.get('context') if mode in {'context','review','suggestions','hybrid'} else None
                 if not isinstance(scene, str) or not scene.strip() or scene.startswith(('renderer/', 'resources/')):
                     scene = None
@@ -752,12 +909,16 @@ def _llm_text(entries, config, target, mode):
             "target_language": target,
             "scene": ('见条目或上下文' if compact and any(grouped.values()) else '未提供') if compact else "\n".join(scenes) or "未提供",
             "context": context_text,
-            "glossary": _setting(config, "glossary") or "未提供",
+            "glossary": selected_glossary or "未提供",
             "text": json.dumps(rows, ensure_ascii=False),
         }
     except (TypeError, ValueError, RecursionError):
         raise TranslationError("条目上下文格式无效。") from None
     rendered = _PROMPT_TOKEN.sub(lambda match: fields[match[1]], template)
+    if not compact and template != default and any("preserve_names" in row for row in rows):
+        note = ("Copy each protected place-name placeholder unchanged as often as listed. Translate surrounding generic terms."
+                if _english_ui(config) else "地名占位符必须原样保留且次数不变，周围通名照常翻译。")
+        rendered = note + "\n\n" + rendered
     if references and "{context}" not in template:
         rendered = fields["context"] + "\n\n" + rendered
     if "{text}" not in template:
@@ -1032,9 +1193,9 @@ def _llm_translate(provider, entries, target, config, cancel, mode):
     response = _llm_request(provider, config, cancel, _SYSTEM_PROMPT, _llm_text(entries, config, target, mode))
     if config.get("accept_partial_results"):
         return _partial_llm_result(provider, response, entries, "translations",
-                                   lambda entry, row, ordinal: _validated_translation(entry, row.get("translation"), ordinal))
+                                   lambda entry, row, ordinal: _validated_translation(entry, row.get("translation"), ordinal, target=target))
     rows = _llm_rows(provider, response, entries, "translations")
-    return _validate_result(entries, {row["id"]: row.get("translation") for row in rows})
+    return _validate_result(entries, {row["id"]: row.get("translation") for row in rows}, target=target)
 
 
 def _english_ui(config):
@@ -1053,16 +1214,22 @@ def validate_review_config(config: dict) -> None:
     _setting(config, "review_prompt")
 
 
-def _review_row(entry, row, ordinal):
+def _review_row(entry, row, ordinal, *, target=None):
     status, translation, reason = (row.get(field) for field in ("status", "translation", "reason"))
     if status == "revise" and all(isinstance(value, str) and value.strip() and "\0" not in value
                                   for value in (translation, reason)):
-        translation = _validated_translation(entry, translation, ordinal)
+        translation = _validated_translation(entry, translation, ordinal, target=target)
         reason = reason.strip()
         if translation == entry["translation"]:
             raise TranslationError(f"第 {ordinal} 项的修订译文与现有译文相同。")
     elif status != "keep" or translation != "" or reason != "":
         raise TranslationError(f"第 {ordinal} 项的复核状态或内容无效。")
+    if status == "keep":
+        conflict = translation_checks.validate(entry["source"], entry["translation"], target, entry.get('slot_meanings'))
+        if conflict:
+            raise TranslationError(f"第 {ordinal} 项：{conflict}")
+        _validate_place_names(entry["source"], entry["translation"], ordinal, current=True)
+        _validate_court_name_fallback(entry["source"], entry["translation"], ordinal, target)
     return {"translation": translation, "reason": reason}
 
 
@@ -1085,11 +1252,11 @@ def review(entries: list[dict], target: str, config: dict, cancel: Event) -> dic
     system_prompt = _REVIEW_SYSTEM_PROMPT + f" reason 字段使用 {reason_language}。"
     response = _llm_request(provider, config, cancel, system_prompt, _llm_text(entries, config, target, "suggestions"))
     if config.get("accept_partial_results"):
-        result = _partial_llm_result(provider, response, entries, "reviews", _review_row)
+        result = _partial_llm_result(provider, response, entries, "reviews", lambda entry, row, ordinal: _review_row(entry, row, ordinal, target=target))
         _check_cancel(cancel)
         return result
     rows = _llm_rows(provider, response, entries, "reviews")
-    result = {entry["id"]: _review_row(entry, row, ordinal)
+    result = {entry["id"]: _review_row(entry, row, ordinal, target=target)
               for ordinal, (entry, row) in enumerate(zip(entries, rows, strict=True), 1)}
     _check_cancel(cancel)
     return result

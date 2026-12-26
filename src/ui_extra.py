@@ -4,6 +4,60 @@ import re
 _FIELDS = {'description', 'hint', 'offScreenHint', 'blurb'}
 
 
+def status_choices(root, data, walk, literal):
+    """Sibling text labels assigned to the same local variable before JSX display."""
+    declarations, writes, rendered, unsafe = {}, {}, set(), set()
+    owner_types = {'arrow_function', 'function_expression', 'function_declaration', 'method_definition'}
+    for node in walk(root):
+        kind = node.type
+        if kind not in {'pair', 'variable_declarator', 'assignment_expression', 'augmented_assignment_expression', 'update_expression'}:
+            continue
+        if kind == 'pair':
+            key = node.child_by_field_name('key')
+            if key is None or data[key.start_byte:key.end_byte] != b'children':
+                continue
+            call = node.parent.parent if node.parent else None
+            if call is None or call.type != 'arguments' or not call.named_children:
+                continue
+            tag = literal(call.named_children[0], data)
+            if not tag or tag[0] not in ('span','div','strong','p','small','label','b','em','h2','h3'):
+                continue
+        field = {'pair':'value', 'variable_declarator':'name', 'update_expression':'argument'}.get(kind, 'left')
+        ident = node.child_by_field_name(field)
+        if ident is None or ident.type != 'identifier':
+            continue
+        owner = node.parent
+        while owner is not None and owner.type not in owner_types:
+            owner = owner.parent
+        if owner is None:
+            continue
+        token = owner.id, data[ident.start_byte:ident.end_byte]
+        if kind == 'pair':
+            rendered.add(token)
+        elif kind == 'variable_declarator':
+            if token in declarations or node.parent.parent != owner.child_by_field_name('body'):
+                unsafe.add(token)
+            declarations[token] = node.child_by_field_name('value')
+        elif kind == 'assignment_expression':
+            writes.setdefault(token, []).append(node.child_by_field_name('right'))
+        else:
+            unsafe.add(token)
+    for token, initial in declarations.items():
+        if token in unsafe or token not in rendered or token not in writes:
+            continue
+        labels = []
+        for expr in [initial, *writes[token]]:
+            if expr is None or expr.type != 'string':
+                break
+            parsed = literal(expr, data)
+            if not parsed or parsed[1] or not re.fullmatch(r"[A-Z][A-Za-z'’]*(?:[ -][A-Za-z'’]+){0,5}", parsed[0]):
+                break
+            labels.append((expr, parsed[0]))
+        else:
+            if len({label for _, label in labels}) >= 2:
+                yield labels
+
+
 def tutorial_returns(root, data, name, walk):
     if not name.rsplit('/', 1)[-1].startswith('TutorialManager-'):
         return
