@@ -372,15 +372,15 @@ def _record(dest: dict, source: str, context: str, key: str, expanded: tuple[str
             priority: int, *, sequence: bool = False, groups: dict | None = None,
             group: tuple | None = None, position: tuple[int, int] = (0, 0),
             preserve_existing: bool = False) -> None:
-    if not _natural(source, visible=priority >= 2):
+    if not _natural(source, visible=priority >= 2) and not (key == 'renderer/Main game/communication duration' and source == '{0} ({1}h)' and expanded == ('{0}', '{1}')) and not (key == 'renderer/career/visible evidence tag' and re.fullmatch(r'[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+', source)):
         return
     if expanded:
         if len(expanded) > 8 or _PLACEHOLDER.findall(source) != list(expanded):
             return
         parts = _PLACEHOLDER.split(source)
-        if not _WORD.search(" ".join(parts)) or any(not part for part in parts[1:-1]):
+        if (key != 'renderer/Main game/communication duration' and not _WORD.search(' '.join(parts))) or any(not part for part in parts[1:-1]):
             return
-        if not parts[0].strip() and not parts[-1].strip() and not any(len(part.strip()) >= 3 for part in parts[1:-1]):
+        if (key != 'renderer/Main game/communication duration' and not parts[0].strip() and not parts[-1].strip() and not any(len(part.strip()) >= 3 for part in parts[1:-1])):
             return
     mode = 2 if sequence else 1
     candidate = _Candidate(source, context, key, expanded, -1 if preserve_existing else priority, mode, group, position)
@@ -960,6 +960,20 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
     for source in evidence_task_titles.candidates(screen, root, data, _walk, _name, _literal):
         _record(dest, source, 'CaseWorkspaceView • evidence task title',
                 'renderer/CaseWorkspaceView/evidence short title', (), 2, preserve_existing=True)
+    import venue_intro
+    venue_intro.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, dest)
+    import argument_templates
+    argument_templates.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, dest)
+    import calendar_accessibility
+    calendar_accessibility.collect(screen, data, _record, dest)
+    import planner_display
+    planner_display.collect(screen, data, _record, dest)
+    import court_speech
+    court_speech.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, dest)
+    import event_texts
+    event_texts.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _scope, _record, dest)
+    import witness_explanations
+    witness_explanations.collect(screen, root, data, _walk, _name, _literal, _record, dest)
     import versus_display
     versus_display.collect(screen, data, _record, dest)
     import quoted_display
@@ -1047,6 +1061,12 @@ class Scan:
     _plural_suffixes: dict = field(default_factory=dict)
     _inline_skeletons: set = field(default_factory=set)
     _static_inline_texts: set = field(default_factory=set)
+    _dynamic_candidates: list = field(default_factory=list)
+    _dynamic_sources: dict = field(default_factory=dict)
+    _event_candidates: list = field(default_factory=list)
+    _career_local_candidates: list = field(default_factory=list)
+    _context_related: dict = field(default_factory=dict)
+    _context_shared: set = field(default_factory=set)
 
 
 def review_groups(scanned: Scan, entries: list[dict]) -> list[list[dict]]:
@@ -1067,37 +1087,40 @@ def review_groups(scanned: Scan, entries: list[dict]) -> list[list[dict]]:
 
 
 def batch_context(scanned: Scan, entries: list[dict], depth: int) -> list[dict]:
-    """Return up to depth preceding and following original strings per entry."""
+    """Return local ordered neighbors and optional separately marked related text."""
     if depth <= 0:
         return []
     result = []
     for entry in entries:
         key = entry["id"]
-        offset = scanned._context_positions.get(key)
-        if offset is None:
+        if key in scanned._context_shared:
             continue
-        group = scanned._context_groups[scanned._candidates[key].group]
-
-        def neighbors(items, *, before):
-            selected = []
-            seen = {entry["source"]}
-            for item in items:
-                if item.source in seen:
-                    continue
-                seen.add(item.source)
-                source = item.source
-                limit = _NEIGHBOR_EXCERPT_LENGTH
-                if len(source) > limit:
-                    source = "…" + source[-limit:] if before else source[:limit] + "…"
-                selected.append({"source": source, "context": item.context})
-                if len(selected) == depth:
-                    break
-            return selected
-
-        before = neighbors((group[i] for i in range(offset - 1, -1, -1)), before=True)
-        after = neighbors((group[i] for i in range(offset + 1, len(group))), before=False)
-        if before or after:
-            result.append({"id": key, "before": list(reversed(before)), "after": after})
+        offset = scanned._context_positions.get(key)
+        before, after = [], []
+        if offset is not None:
+            group = scanned._context_groups[scanned._candidates[key].group]
+            def neighbors(items, *, before):
+                selected, seen = [], {entry["source"]}
+                for item in items:
+                    if item.source in seen:
+                        continue
+                    seen.add(item.source)
+                    source = item.source
+                    limit = _NEIGHBOR_EXCERPT_LENGTH
+                    if len(source) > limit:
+                        source = "…" + source[-limit:] if before else source[:limit] + "…"
+                    selected.append({"source": source, "context": item.context})
+                    if len(selected) == depth:
+                        break
+                return selected
+            before = list(reversed(neighbors((group[i] for i in range(offset - 1, -1, -1)), before=True)))
+            after = neighbors((group[i] for i in range(offset + 1, len(group))), before=False)
+        related = scanned._context_related.get(key, [])[:depth] if not before and not after else []
+        if before or after or related:
+            window = {"id": key, "before": before, "after": after}
+            if related:
+                window['related'] = related
+            result.append(window)
     return result
 
 
@@ -1120,6 +1143,27 @@ def scan(folder: str) -> Scan:
         static_inline_texts = set()
         deferred_visible_lookup = []
         late_candidates = []
+        dynamic_candidates = {}
+        dynamic_sources = {}
+        evidence_tags = set()
+        evidence_types = set()
+        evidence_type_display = False
+        evidence_tag_display = False
+        event_candidates = {}
+        finance_candidates, finance_labels, indirect_candidates = {}, set(), {}
+        printed_labels = set()
+        report_candidates, trial_composite_candidates = {}, {}
+        short_display_candidates = {}
+        sentence_candidates, case_control_candidates = {}, {}
+        status_candidates, status_domains = {}, {}
+        career_display_candidates = {}
+        timeline_planner_titles, timeline_event_titles = set(), set()
+        career_local_candidates = {}
+        context_hints = {}
+        control_hints = {}
+        court_deadline_candidates = {}
+        career_schedule_candidates = {}
+        career_enum_domains, career_enum_sites = {}, set()
         with path.open("rb") as file:
             metadata = json.loads(archive.read(file, "package.json"))
             if metadata.get("name") != "attorney-adventure" or _HTML not in archive.files:
@@ -1133,10 +1177,60 @@ def scan(folder: str) -> Scan:
                     found = _script_candidates(script, name, candidates, groups, suffix_signatures, late_candidates)
                     inline_root = _parse(script, name).root_node
                     aliases, _ = _jsx_imports(inline_root, script)
+                    import context_recovery
+                    context_hints.update(context_recovery.collect(name, inline_root, script, aliases, groups,
+                                                                  _walk, _name, _literal, _jsx_parts))
+                    import control_usage
+                    control_hints.update(control_usage.collect(name, inline_root, script, aliases, groups,
+                                                               _name, _jsx_parts))
                     import visible_lookup
                     screen = _CHUNK.sub('', name.rsplit('/', 1)[-1])
                     if screen == 'index':
                         screen = 'Main game'
+                    import career_enums
+                    career_enums.collect(screen, inline_root, script, _walk, _name, _literal, career_enum_domains, career_enum_sites)
+                    import career_schedule
+                    career_schedule.collect(screen, script, _record, career_schedule_candidates)
+                    import court_deadline
+                    court_deadline.collect(screen, inline_root, script, _walk, _name, _literal, _record, court_deadline_candidates)
+                    import career_local_sources
+                    career_local_sources.collect(screen, inline_root, script, _walk, _name, _literal, _scope, _record, career_local_candidates)
+                    import venue_intro, argument_templates, event_texts, dynamic_sources as source_domains
+                    event_texts.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, event_candidates)
+                    import career_display
+                    career_display.collect(screen, script, _record, career_display_candidates)
+                    if screen in ('Main game', 'CaseWorkspaceView', 'TrialView'):
+                        import status_display
+                        status_display.collect(screen, inline_root, script, _walk, _name, _literal, _record, status_candidates, status_domains)
+                    import sentence_display, case_controls
+                    sentence_display.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _record, sentence_candidates)
+                    case_controls.collect(screen, script, _record, case_control_candidates)
+                    import short_display
+                    short_display.collect(screen, inline_root, script, _walk, _name, _literal, _record, short_display_candidates, dynamic_sources)
+                    import report_display, trial_composites
+                    report_display.collect(screen, inline_root, script, _walk, _name, _literal, _record, report_candidates)
+                    trial_composites.collect(screen, inline_root, script, _walk, _name, _literal, _record, trial_composite_candidates)
+                    import printed_evidence
+                    printed_labels.update(printed_evidence.candidates(screen, inline_root, script, _walk, _name, _literal))
+                    import timeline_event_titles as timeline_titles
+                    planner_titles, event_titles = timeline_titles.collect(screen, script)
+                    timeline_planner_titles.update(planner_titles)
+                    timeline_event_titles.update(event_titles)
+                    import finance_display, indirect_messages
+                    finance_display.collect(screen, inline_root, script, _walk, _name, _literal, _scope, _record, finance_candidates, finance_labels)
+                    indirect_messages.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, indirect_candidates)
+                    source_domains.collect(screen, inline_root, script, _walk, _name, _literal, dynamic_sources)
+                    import career_evidence_tags
+                    evidence_tags.update(career_evidence_tags.candidates(screen, inline_root, script, _walk, _name, _literal))
+                    evidence_tag_display |= career_evidence_tags.display_site(screen, script)
+                    evidence_types.update(career_evidence_tags.type_candidates(screen, inline_root, script, _walk, _name, _literal))
+                    evidence_type_display |= career_evidence_tags.type_display_site(screen, script)
+                    import planner_display
+                    domain = planner_display.actions(screen, script)
+                    if domain:
+                        dynamic_sources.setdefault('planner_action', set()).update(domain)
+                    venue_intro.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _record, dynamic_candidates)
+                    argument_templates.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _record, dynamic_candidates)
                     for field, node in visible_lookup.candidates(inline_root, script, _walk, _name, _literal, _scope, _jsx_parts, aliases):
                         value = _literal(node, script)
                         if value is not None:
@@ -1161,6 +1255,22 @@ def scan(folder: str) -> Scan:
                 elif name.startswith(f"{_BUILD}/data/cases/") and name.endswith(".json"):
                     data = json.loads(archive.read(file, name))
                     _case_candidates(data, Path(name).stem, candidates, groups)
+        if evidence_type_display:
+            for source in sorted(evidence_types):
+                if evidence_tag_display and source.casefold() in {tag.replace('_', ' ').casefold() for tag in evidence_tags}:
+                    continue
+                _record(candidates, source, 'Career • evidence type display', career_evidence_tags.TYPE_KEY, (), 2, preserve_existing=True)
+            dynamic_sources['evidence_type'] = evidence_types | {
+                re.sub(r'\b\w', lambda m: m.group().upper(), tag.replace('_', ' ').lower())
+                for tag in evidence_tags
+            }
+        if evidence_tag_display:
+            dynamic_sources['evidence_tag'] = evidence_tags
+            import career_evidence_tags
+            import career_enums
+            investigation_labels = {source for field, source in career_enums.candidates(career_enum_domains, career_enum_sites) if field == 'investigation'}
+            for source in sorted(evidence_tags - investigation_labels):
+                _record(candidates, source, 'Career • evidence tag display', career_evidence_tags.KEY, (), 2, preserve_existing=True)
         for item in charge_catalog:
             _record(candidates, item['name'], 'Charge catalog • name', 'renderer/charge catalog/name', (), 2,
                     preserve_existing=True)
@@ -1182,6 +1292,41 @@ def scan(folder: str) -> Scan:
         for screen, field, value in deferred_visible_lookup:
             _record(candidates, value[0], f'{screen} • visible data • {field}',
                     f'renderer/{screen}/visible data/{field}', value[1], 2, preserve_existing=True)
+        import career_enums
+        for field, source in career_enums.candidates(career_enum_domains, career_enum_sites):
+            _record(candidates, source, f"Career • {field} display",
+                    f"renderer/career/visible enum/{field}", (), 2, preserve_existing=True)
+        import planner_display
+        planner_display.finalize(candidates, dynamic_sources.get('planner_action', set()), _record)
+        for item in (*career_local_candidates.values(), *court_deadline_candidates.values(), *career_schedule_candidates.values()):
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
+        for item in career_display_candidates.values():
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
+        import timeline_event_titles as timeline_titles
+        dynamic_sources['timeline_planner_titles'] = timeline_planner_titles
+        dynamic_sources['timeline_event_titles'] = timeline_event_titles
+        for source in sorted(timeline_planner_titles | timeline_event_titles):
+            _record(candidates, source, 'CaseWorkspaceView • timeline event title', timeline_titles.KEY, (), 2, preserve_existing=True)
+        import printed_evidence
+        dynamic_sources['printed_evidence'] = printed_labels
+        for source in sorted(printed_labels):
+            _record(candidates, source, 'ExhibitArtView • printed label', printed_evidence.KEY, (), 2, preserve_existing=True)
+        import finance_display
+        dynamic_sources['finance_names'] = finance_labels
+        dynamic_sources['finance_templates'] = {item.source for item in finance_candidates.values()}
+        for source in sorted(finance_labels):
+            _record(candidates, source, 'Finance • ledger description', finance_display.KEY, (), 2, preserve_existing=True)
+        for item in (*finance_candidates.values(), *indirect_candidates.values()):
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
+        for item in (*report_candidates.values(), *trial_composite_candidates.values()):
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
+        dynamic_sources['status_domains'] = status_domains
+        for item in status_candidates.values():
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
+        for item in short_display_candidates.values():
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
+        for item in (*sentence_candidates.values(), *case_control_candidates.values()):
+            _record(candidates, item.source, item.context, item.key, item.expanded, 2, preserve_existing=True)
         if not imports or not candidates:
             raise ValueError("当前游戏版本的界面结构与翻译工具不兼容。")
         if len({record[2] for matches in imports.values() for record in matches}) != 1:
@@ -1190,6 +1335,14 @@ def scan(folder: str) -> Scan:
         versus_enums.finalize(candidates)
         ordered = sorted(candidates.values(), key=lambda item: (-item.priority, item.context, item.source))
         entries = [candidate.entry() for candidate in ordered]
+        display_slots = defaultdict(set)
+        for item in dynamic_candidates.values():
+            if item.expanded and len(item.variable_types) == len(item.expanded):
+                display_slots[(item.source, item.expanded)].add(item.variable_types)
+        for entry, item in zip(entries, ordered):
+            kinds = display_slots.get((item.source, item.expanded), set())
+            if len(kinds) == 1:
+                entry['display_slots'] = list(next(iter(kinds)))
         for entry in entries:
             if entry['key'] == 'renderer/inline display':
                 evidence = set().union(*(values for (tag, source), values in inline_slot_evidence.items()
@@ -1199,19 +1352,70 @@ def scan(folder: str) -> Scan:
                     entry['context'] += ' • ' + description
         selected = {entry["id"]: candidate for entry, candidate in zip(entries, ordered)}
         context_groups = {group: [sites[key] for key in sorted(sites)] for group, sites in groups.items()}
+        import scoped_meaning
+        split_labels = scoped_meaning.split(entries, selected, context_groups)
+        # The original shared ID was stored with the disciplinary screen's key.
+        # Keep that ID and its existing sentencing translations, but draw the
+        # references for the general fallback from the trial instead.
+        if any(item.key == 'renderer/PracticeDashboard/bar probation' for item in split_labels):
+            trial_sites = [item for sites in context_groups.values() for item in sites
+                           if item.source == 'Probation' and item.key == 'renderer/TrialView/component/label']
+            if len(trial_sites) == 1:
+                for entry in entries:
+                    if entry['source'] == 'Probation':
+                        site = replace(trial_sites[0], key=entry['key'], context='TrialView • criminal sentencing')
+                        selected[entry['id']] = site
+                        entry['context'] = site.context
+                        entry['control_usage'] = 'Criminal sentencing. A period of court supervision measured in months.'
+            else:
+                split_labels = [item for item in split_labels if item.key != scoped_meaning.PROBATION_KEY]
+        for candidate in split_labels:
+            entry = candidate.entry()
+            if entry["id"] not in selected:
+                entries.append(entry)
+                selected[entry["id"]] = candidate
         offsets = {group: {(item.position, item.source, item.expanded): index for index, item in enumerate(sites)}
                    for group, sites in context_groups.items() if len(sites) > 1}
         context_positions = {
             key: offsets[item.group][item.position, item.source, item.expanded]
             for key, item in selected.items() if item.group in offsets
         }
+        import context_recovery
+        kinds, shared = context_recovery.kinds_and_shared(entries, selected, context_groups, context_hints)
+        separated = {(item.source, item.expanded) for item in split_labels}
+        scanned_sources = {item.source for item in selected.values() if not item.expanded}
+        related = {}
+        for entry in entries:
+            key = entry['id']
+            candidate = selected[key]
+            if (candidate.source, candidate.expanded) in separated:
+                shared.discard(key)
+                kinds[key] = 'ui' if candidate.group and candidate.group[1] == 'ui' else 'object'
+            usage = control_hints.get((candidate.group, candidate.position[1]))
+            if usage:
+                entry['control_usage'] = usage
+            if key in shared:
+                continue
+            offset = context_positions.get(key)
+            if offset is not None and any(x.source != candidate.source for x in context_groups[candidate.group]):
+                continue
+            source = context_hints.get((candidate.group, candidate.position[1]))
+            if source and source in scanned_sources and source != candidate.source:
+                related[key] = [{'source': source, 'context': 'Verified parent label in the same source container'}]
+                kinds[key] = 'related'
+        for entry in entries:
+            if entry['id'] in kinds:
+                entry['context_kind'] = kinds[entry['id']]
         return Scan(version, fingerprint, entries, archive,
-                    selected, imports, context_groups, context_positions, charge_catalog, suffix_signatures, inline_skeletons | deferred_inline, static_inline_texts)
+                    selected, imports, context_groups, context_positions, charge_catalog, suffix_signatures, inline_skeletons | deferred_inline, static_inline_texts, list(dynamic_candidates.values()), dynamic_sources, list(event_candidates.values()) + list(indirect_candidates.values()), list(career_local_candidates.values()), related, shared)
     except (OSError, KeyError, TypeError, UnicodeError, struct.error, json.JSONDecodeError) as error:
         raise ValueError(f"无法扫描游戏包（{path.name}）：{error}") from error
 
 _RENDERER = r"""
 const exact = new Map(localization.whole);
+const dynamicObjections = new Map(localization.dynamicObjections || []);
+const dynamicLabels = new Map(localization.dynamicLabels || []);
+const dynamicTitles = new Map(localization.dynamicTitles || []);
 const motionAliases = new Map();
 for (const [source, translated] of exact) {
   if (source.length < 4 || !/^[A-Z]/.test(source)) continue;
@@ -1265,6 +1469,11 @@ function match(value, rule, depth) {
   const values = [];
   for (const following of pieces.slice(1, -1)) {
     let end = value.indexOf(following, cursor);
+    if (first === 'Logged ' && following === ' for ') {
+      const nextDelimiter = pieces[2] ? value.indexOf(pieces[2], cursor) : limit;
+      const lastFor = value.lastIndexOf(following, nextDelimiter >= cursor ? nextDelimiter : limit);
+      if (lastFor >= cursor) end = lastFor;
+    }
     // Motion remarks contain several adjacent, space-separated phrases. Prefer
     // a known complete component so spaces inside it do not split a slot.
     if (first === 'Granted. ' && pieces[1] === ' lies here: ' && following === ' ') {
@@ -1281,6 +1490,9 @@ function match(value, rule, depth) {
     cursor = end + following.length;
   }
   values.push(value.slice(cursor, limit));
+  const isCourtDeadline = first === 'Next court date (' && pieces[1] === ') ';
+  if (isCourtDeadline && pieces.length === 4 && (!/^\d+$/.test(values[1]) || !/^\d{4}-\d{2}-\d{2}$/.test(values[2]))) return;
+  if (isCourtDeadline && pieces.length === 3 && last === '' && !/^\d{4}-\d{2}-\d{2}$/.test(values[1])) return;
   const pluralSuffixes = rule[5] || [];
   if (pluralSuffixes.some(index => !['', 's'].includes(values[index]))) return;
   const types = rule[4] || [];
@@ -1312,6 +1524,14 @@ function match(value, rule, depth) {
   return target.map(part => {
     if (typeof part !== "number") return part;
     const captured = values[part];
+    if (isCourtDeadline && part > 0) return captured;
+    const sentenceSlot = part === 1 && ((first === 'Case ' && pieces.length === 3 &&
+      (pieces[1] === ' finalized. Sentence: ' || pieces[1] === ' sentenced. ')) ||
+      (first === 'Attended ' && pieces.length === 3 && pieces[1] === '. The court pronounced: ' && last === '.'));
+    if (sentenceSlot && typeof sentenceDisplay === 'function') return sentenceDisplay(captured) ?? captured;
+    if (first === 'Logged ' && part === 0) return appearanceTitle(captured);
+    if (first === 'Logged ' && part === 1) return captured;
+    if (first === 'Logged ' && part === 2 && pieces[2] === '. Notes: ') return appearanceNotes(captured);
     if (typeof __aatDate === 'function') {
       const date = __aatDate(captured);
       if (date !== captured) return date;
@@ -1334,10 +1554,130 @@ function match(value, rule, depth) {
     if (known != null) return known;
     if (motionArgument && motionArgumentAliases.has(captured) && motionArgumentAliases.get(captured) === null) return captured;
     if (depth < 3 && captured.length < value.length && /[A-Za-z]{2}/.test(captured)) {
+      const nested = eventNested(captured);
+      if (nested !== undefined) return nested;
       return template(captured, 1, depth + 1);
     }
     return captured;
   }).join("");
+}
+
+const eventSourcePatterns = [...(localization.eventPatterns || []), ...localization.templates.map(rule => rule[0])];
+function appearanceTitle(value) {
+  for (const [source, translated] of localization.appearanceTitles || []) {
+    const pieces = source.split('{0}');
+    if (pieces.length !== 2 || !pieces[0] || !value.startsWith(pieces[0]) || !value.endsWith(pieces[1])) continue;
+    const end = value.length - pieces[1].length;
+    const person = value.slice(pieces[0].length, end);
+    if (!person || /[\r\n]/.test(person)) continue;
+    return translated.replace('{0}', () => person);
+  }
+  return exact.get(value) ?? value;
+}
+function appearanceNotes(value) {
+  return value.split(/(\r\n|\r|\n)/).map(line => {
+    if (!line || /^[\r\n]+$/.test(line)) return line;
+    const text = line.trim();
+    if (!text) return line;
+    let result = exact.get(text);
+    if (result === undefined) {
+      for (const pieces of localization.appearanceNotePatterns || []) {
+        if (pieces.join('').trim().length < 12 || !text.startsWith(pieces[0]) || !text.endsWith(pieces.at(-1))) continue;
+        const candidates = head.get(text.slice(0, 2)) || [];
+        const rule = candidates.find(item => JSON.stringify(item[0]) === JSON.stringify(pieces));
+        const matched = rule && match(text, rule, 1);
+        if (matched !== undefined && matched !== null) { result = matched; break; }
+      }
+    }
+    if (result === undefined) return line;
+    const offset = line.indexOf(text);
+    return line.slice(0, offset) + result + line.slice(offset + text.length);
+  }).join('');
+}
+function eventMatchSource(value) {
+  return eventSourcePatterns.some(pieces => {
+    if (pieces.join('').trim().length < 8 || !value.startsWith(pieces[0]) || !value.endsWith(pieces.at(-1))) return false;
+    let cursor = pieces[0].length, limit = value.length - pieces.at(-1).length;
+    for (const part of pieces.slice(1, -1)) {
+      const pos = value.indexOf(part, cursor);
+      if (pos < cursor || pos + part.length > limit) return false;
+      cursor = pos + part.length;
+    }
+    return cursor <= limit;
+  });
+}
+function eventNested(value) {
+  const trimmed = value.trim();
+  if (!trimmed || !/^(?:\d+ more referrals? (?:is|are) waiting\.)$/.test(trimmed)) return;
+  const translation = exact.get(trimmed) ?? template(trimmed, 1, 1);
+  if (translation === trimmed) return;
+  const offset = value.indexOf(trimmed);
+  return value.slice(0, offset) + translation + value.slice(offset + trimmed.length);
+}
+function eventBoundarySpaces(value) {
+  const text = value.trim();
+  if (text === value || !text || !eventMatchSource(text)) return;
+  const result = exact.get(text) ?? template(text, 1);
+  if (result === text) return;
+  const start = value.indexOf(text);
+  return value.slice(0, start) + result + value.slice(start + text.length);
+}
+function eventSeparated(value) {
+  for (const marker of localization.eventSuffixes || []) {
+    if (marker.trim().length < 12) continue;
+    const pos = value.indexOf(' ' + marker);
+    if (pos <= 0) continue;
+    const first = value.slice(0, pos), second = value.slice(pos + 1);
+    if (!/[.!?]$/.test(first) || !eventMatchSource(first) || !eventMatchSource(second)) continue;
+    const left = exact.get(first) ?? template(first, 1);
+    const right = exact.get(second) ?? template(second, 1);
+    if (left !== first && right !== second) return left + ' ' + right;
+  }
+}
+function eventDuration(value) {
+  const rule = localization.communicationRule;
+  if (!rule) return;
+  const match = /^(.+?) \((\d{1,3}(?:\.\d{1,2})?)h\)$/.exec(value);
+  if (!match || Number(match[2]) <= 0 || Number(match[2]) > 3) return;
+  const inner = match[1];
+  const translated = exact.get(inner) ?? (eventMatchSource(inner) ? template(inner, 1) : inner);
+  if (translated === inner) return;
+  return rule.replace(/\{([01])\}/g, (_, index) => index === '0' ? translated : match[2]);
+}
+function eventWrapper(value) {
+  const prefix = /^([A-Z]{1,8}-\d{4}-\d+:\s+)([\s\S]+)$/.exec(value);
+  const suffix = /^([\s\S]+?)(\s+\([A-Z]{1,8}-\d{4}-\d+\))$/.exec(value);
+  const inner = prefix ? prefix[2] : suffix ? suffix[1] : null;
+  if (!inner) return;
+  const direct = exact.get(inner);
+  const result = direct !== undefined ? direct : (eventDuration(inner) ?? eventSeparated(inner) ?? (eventMatchSource(inner) ? template(inner, 1) : inner));
+  if (result === inner) return;
+  return prefix ? prefix[1] + result : result + suffix[2];
+}
+function dynamicDisplay(value) {
+  for (const [source, pieces, translation, key, types] of localization.dynamicRules || []) {
+    if (!value.startsWith(pieces[0]) || !value.endsWith(pieces.at(-1))) continue;
+    const limit = value.length - pieces.at(-1).length;
+    let cursor = pieces[0].length, values = [], ok = limit >= cursor;
+    for (const part of pieces.slice(1, -1)) {
+      const end = value.indexOf(part, cursor);
+      if (end < cursor || end + part.length > limit) { ok = false; break; }
+      values.push(value.slice(cursor, end)); cursor = end + part.length;
+    }
+    if (!ok) continue;
+    values.push(value.slice(cursor, limit));
+    if (values.some(x => !x || /[\r\n]/.test(x))) continue;
+    if (key.endsWith('/court introduction') && (values.length > 2 || (values.length === 2 && !/^\d+$/.test(values[1])))) continue;
+    if (translation == null) return value;
+    return translation.replace(/\{(\d+)\}/g, (_, i) => {
+      const captured = values[Number(i)];
+      if (key.endsWith('/court introduction')) return captured;
+      if (types?.[Number(i)] === 'objection') return dynamicObjections.get(captured.toLowerCase()) ?? captured;
+      if (types?.[Number(i)] === 'label') return dynamicLabels.get(captured.toLowerCase()) ?? captured;
+      if (types?.[Number(i)] === 'title') return dynamicTitles.get(captured.toLowerCase()) ?? captured;
+      return captured;
+    });
+  }
 }
 
 function template(value, mode, depth = 0, multilineOnly = false) {
@@ -1369,11 +1709,12 @@ export function localize(value) {
   if (typeof value !== "string") return value;
   const whole = exact.get(value);
   if (whole !== undefined) return whole;
-  const trimmed = value.trim();
-  if (trimmed !== value && exact.has(trimmed)) {
-    const index = value.indexOf(trimmed);
-    return value.slice(0, index) + exact.get(trimmed) + value.slice(index + trimmed.length);
-  }
+  const bail = typeof bailSummary === "function" ? bailSummary(value) : undefined;
+  if (bail !== undefined) return bail;
+  const sentenceEnvelopeResult = typeof sentenceEnvelope === "function" ? sentenceEnvelope(value) : undefined;
+  if (sentenceEnvelopeResult !== undefined) return sentenceEnvelopeResult;
+  const sentence = typeof sentenceDisplay === "function" ? sentenceDisplay(value) : undefined;
+  if (sentence !== undefined) return sentence;
   if (!/[\r\n]/.test(value)) {
     // A generated witness count may be appended to an otherwise independent
     // description and followed by a case number. Never capture that prefix.
@@ -1382,6 +1723,35 @@ export function localize(value) {
       const sentence = template(ending[2], 1);
       if (sentence !== ending[2]) return localize(ending[1]) + sentence + (ending[3] || '');
     }
+  }
+  if (/[\r\n]/.test(value) && value.startsWith('Logged ') && value.includes('. Notes: ')) {
+    const logged = (head.get('Lo') || []).find(rule => rule[0].length === 4 && rule[0][0] === 'Logged '
+      && rule[0][1] === ' for ' && rule[0][2] === '. Notes: ' && rule[0][3] === '');
+    const result = logged && match(value, logged, 0);
+    if (result !== undefined && result !== null) return result;
+  }
+  const careerText = typeof careerDisplayText === "function" ? careerDisplayText(value) : undefined;
+  if (careerText !== undefined) return careerText;
+  const finance = typeof financeDisplay === "function" ? financeDisplay(value) : undefined;
+  if (finance !== undefined) return finance;
+  const schedule = hearingSchedule(value);
+  if (schedule !== undefined) return schedule;
+  const wrapped = eventWrapper(value);
+  if (wrapped !== undefined) return wrapped;
+  const spaced = eventBoundarySpaces(value);
+  if (spaced !== undefined) return spaced;
+  const duration = eventDuration(value);
+  if (duration !== undefined) return duration;
+  const separated = eventSeparated(value);
+  if (separated !== undefined) return separated;
+  const dynamic = dynamicDisplay(value);
+  if (dynamic !== undefined) return dynamic;
+  const trimmed = value.trim();
+  if (trimmed !== value && exact.has(trimmed)) {
+    const index = value.indexOf(trimmed);
+    return value.slice(0, index) + exact.get(trimmed) + value.slice(index + trimmed.length);
+  }
+  if (!/[\r\n]/.test(value)) {
     const complete = template(value, 1);
     if (complete !== value) return complete;
     for (const separator of [' · ', ' + ']) {
@@ -1410,6 +1780,8 @@ function isText(value) {
 const inlineRules = new Map(localization.inlineRules || []);
 const inlineSkeletons = new Set((localization.inlineSkeletons || []).map(x => JSON.stringify(x)));
 const timelineRules = new Map(localization.timelineRules || []);
+const timelineEventTitles = new Map(localization.timelineEventTitles || []);
+const timelinePlannerTitles = new Set(localization.timelinePlannerTitles || []);
 const calendarCategories = new Map(localization.calendarCategories || []);
 function inlineChildren(tag, props) {
   if (!['p','span','li','h1','h2','h3','h4','h5','h6'].includes(tag) || !Array.isArray(props.children)
@@ -1481,7 +1853,7 @@ function renderChildren(children) {
       while (isText(children[index + 1])) index += 1;
       const group = children.slice(start, index + 1);
       const original = group.join("");
-      const translated = exact.get(original) ?? template(original, 2, 0, /[\r\n]/.test(original));
+      const translated = exact.get(original) ?? dynamicDisplay(original) ?? template(original, 2, 0, /[\r\n]/.test(original));
       if (translated !== original) {
         replacement.push(translated, ...group.slice(1).map(() => ""));
         changed = true;
@@ -1504,16 +1876,58 @@ function renderChildren(children) {
 function renderProps(type, props) {
   if (!props) return props;
   const tag = typeof type === "string" ? type : type?.[motion];
+  if (props['data-testid'] === 'financial-tab-trust' && !props.contentEditable
+      && typeof scopedMeaning === 'function') {
+    const label = scopedMeaning(tag, props);
+    if (label !== undefined) return {...props, children: label};
+  }
   if (typeof tag !== "string" && type !== fragment) return props;
   let candidate = props;
   for (const attr of attrs) {
+    if ((attr === 'aria-label' || attr === 'title') && props['data-aat-status-music']) continue;
     const original = props[attr];
-    const translated = localize(original);
+    const calendarKind = attr === 'aria-label' && tag === 'div' && props.role === 'gridcell' && /(?:^|\s)practice-calendar__day(?:\s|$)/.test(props.className || '') ? 'month'
+      : attr === 'aria-label' && tag === 'div' && props.role === 'listitem' && /(?:^|\s)flex(?:\s|$)/.test(props.className || '') ? 'week' : null;
+    const calendarResult = calendarKind ? calendarLabel(original, calendarKind) : original;
+    const calendarRecognized = calendarKind && typeof original === 'string' && /^(?:Day \d{1,2}|(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday) \d{1,2})(?:, today)?, (?:nothing scheduled|\d{1,6} on the calendar)$/.test(original);
+    const report = attr === 'aria-label' && !excluded.has(tag) && !props.contentEditable && !exact.has(original) && typeof reportDisplay === 'function' ? reportDisplay(original, tag, props) : undefined;
+    const translated = calendarRecognized ? calendarResult : (report ?? localize(original));
     if (translated !== original) candidate = {...candidate, [attr]: translated};
   }
+  if (props['data-aat-status-music'] || props['data-aat-status-quick']) {
+    candidate = {...candidate};
+    delete candidate['data-aat-status-music'];
+    delete candidate['data-aat-status-quick'];
+    if ((props['data-aat-status-quick'] && tag === 'option') || props['data-aat-status-music']) return candidate;
+  }
   if (excluded.has(tag) || (props.contentEditable && props.contentEditable !== "false")) return candidate;
+  const scoped = typeof scopedMeaning === 'function' ? scopedMeaning(tag, props) : undefined;
+  if (props['data-aat-bar-probation']) {
+    candidate = {...candidate};
+    delete candidate['data-aat-bar-probation'];
+  }
+  if (scoped !== undefined) return {...candidate, children: scoped};
+  const controlled = typeof caseControlChildren === 'function' ? caseControlChildren(tag, props) : undefined;
+  if (controlled !== undefined) return {...candidate, children: controlled};
   const original = props.children;
   const classes = typeof props.className === 'string' ? props.className.split(/\s+/) : [];
+  // These labels are built from verified case elements, not free-form prose.
+  // Translate the original list before the generic joined-template renderer.
+  const elementListSite = Array.isArray(original) && original.length === 2
+    && typeof original[1] === 'string' && classes.includes('text-xs') && classes.includes('uppercase')
+    && classes.includes('tracking-widest') && classes.includes('text-[var(--color-text-muted)]')
+    && ((tag === 'span' && original[0] === 'goes to ')
+        || (tag === 'div' && classes.includes('mt-1') && original[0] === 'Goes to: '));
+  if (elementListSite) {
+    const marker = 'AATLISTMARKER';
+    const prefixSource = original[0] + marker;
+    const prefixResult = template(prefixSource, 2);
+    const labels = original[1].split(' · ').map(label => dynamicLabels.get(label.toLowerCase()) ?? label).join(' · ');
+    if (prefixResult !== prefixSource && prefixResult.split(marker).length === 2)
+      return {...candidate, children: prefixResult.replace(marker, () => labels)};
+    const prefix = exact.get(original[0]) ?? exact.get(original[0].trimEnd());
+    return {...candidate, children: [prefix ?? original[0], labels]};
+  }
   if (tag === 'span' && classes.includes('rounded-full') && classes.includes('text-xs')
       && classes.includes('bg-[color:var(--color-bg-tertiary)]')
       && classes.includes('text-[color:var(--color-text-primary)]')
@@ -1537,8 +1951,15 @@ function renderProps(type, props) {
      (tag === 'p' && props.className === 'text-slate-200'));
   const semiList = tag === 'p' && classes.includes('court-appearance-planner__eyebrow') &&
     Array.isArray(original) && original.some(part => typeof part === 'string' && part.includes('; '));
+  const statementSite = tag === 'p' && classes.includes('text-sm') && classes.includes('text-[var(--color-text-primary)]') && classes.includes('leading-relaxed') && classes.includes('mb-4') && typeof original === 'string';
+  const matchedStatement = statementSite ? versusStatement(original) : original;
   let localized;
-  if ((commaList || semiList) && typeof captureAllowed !== 'undefined') {
+  if (statementSite && matchedStatement !== original && typeof captureAllowed !== 'undefined') {
+    const previous = captureAllowed;
+    captureAllowed = false;
+    try { localized = inlineChildren(tag, props) ?? renderChildren(original); }
+    finally { captureAllowed = previous; }
+  } else if ((commaList || semiList) && typeof captureAllowed !== 'undefined') {
     // Capture the verified components below, never the joined header or case ID.
     const previous = captureAllowed;
     captureAllowed = false;
@@ -1546,6 +1967,13 @@ function renderProps(type, props) {
     finally { captureAllowed = previous; }
   } else {
     localized = inlineChildren(tag, props) ?? renderChildren(original);
+  }
+  if (typeof original === 'string' && !exact.has(original) && typeof reportDisplay === 'function') {
+    const report = reportDisplay(original, tag, props);
+    if (report !== undefined) localized = report;
+  }
+  if (typeof localized === 'string' && typeof sentenceEnvelope === 'function') {
+    localized = sentenceEnvelope(localized) ?? localized;
   }
   if (commaList && localized === original) {
     const value = versusList(original, ', ');
@@ -1569,8 +1997,7 @@ function renderProps(type, props) {
   }
   if (tag === 'p' && classes.includes('text-sm') && classes.includes('text-[var(--color-text-primary)]')
       && classes.includes('leading-relaxed') && classes.includes('mb-4') && typeof original === 'string') {
-    const statement = versusStatement(original);
-    if (statement !== original) localized = statement;
+    if (matchedStatement !== original) localized = matchedStatement;
   }
   if (classes.includes('task-item-category') && Array.isArray(original)) {
     const names = {INVESTIGATION:'Investigation', DISCOVERY:'Discovery', ADMINISTRATIVE:'Administrative'};
@@ -1599,9 +2026,15 @@ function renderProps(type, props) {
         localized = exact.get(task[1]) + ': ' + (evidence ?? task[2]);
     }
   }
-  if (classes.includes('timeline-entry-title') && typeof original === 'string' && original.startsWith('Planner: ')) {
-    const rule = timelineRules.get('Planner: {0}');
-    if (rule && localize(original) === original) localized = rule.replace('{0}', () => localize(original.slice(9)));
+  if (classes.includes('timeline-entry-title') && typeof original === 'string') {
+    if (original.startsWith('Planner: ')) {
+      const suffix = original.slice(9), rule = timelineRules.get('Planner: {0}');
+      const action = timelinePlannerTitles.has(suffix) ? timelineEventTitles.get(suffix) : undefined;
+      if (rule && localize(original) === original) localized = rule.replace('{0}', () => action ?? localize(suffix));
+    } else {
+      const translatedTitle = timelineEventTitles.get(original);
+      if (translatedTitle !== undefined) localized = translatedTitle;
+    }
   }
   const calendarDescription = tag === 'div' && classes.includes('text-xs') && classes.includes('text-[color:var(--color-text-secondary)]');
   if ((classes.includes('timeline-entry-description') || calendarDescription) && typeof localized === 'string') {
@@ -1611,10 +2044,16 @@ function renderProps(type, props) {
     if (rule) localized = localized.replace(/\bUpdated (\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?)(?![\w-])/g,
       (_, date) => rule.replace('{0}', () => date));
   }
-  if (tag === 'li' && Array.isArray(original) && Array.isArray(localized)
-      && original.some(part => typeof part === 'string' && part.startsWith('To convict, each of the following must be proved beyond a reasonable doubt: '))) {
-    const parts = localized.map(part => typeof part === 'string' ? juryElements(part) : part);
-    if (parts.some((part, index) => part !== localized[index])) localized = parts;
+  if (['p','span','div','li'].includes(tag)
+      && !['textbox','searchbox','combobox'].includes(props.role)
+      && !Object.keys(props).some(key => /^on[A-Z]/.test(key))) {
+    if (typeof original === 'string' && typeof localized === 'string')
+      localized = juryElements(original, localized);
+    else if (Array.isArray(original) && Array.isArray(localized)) {
+      const parts = localized.map((part, index) => typeof part === 'string' && typeof original[index] === 'string'
+        ? juryElements(original[index], part) : part);
+      if (parts.some((part, index) => part !== localized[index])) localized = parts;
+    }
   }
   if (['p','span','div','li','h1','h2','h3','h4','h5','h6'].includes(tag)
       && !['textbox','searchbox','combobox'].includes(props.role)
@@ -1637,7 +2076,9 @@ function renderProps(type, props) {
     }
     if (localized !== original) candidate = {...candidate, children: localized};
   }
-  return candidate;
+  const career = typeof careerDisplayProps === "function"
+    ? careerDisplayProps(tag, {...candidate, children: original}, candidate.children) : undefined;
+  return career ?? candidate;
 }
 
 function translated(factory) {
@@ -1647,22 +2088,51 @@ function translated(factory) {
 }
 
 export const j = {...originalRuntime, jsx: translated(originalRuntime.jsx), jsxs: translated(originalRuntime.jsxs)};
-export {versusEnum};
+export {versusEnum, evidenceTag, evidenceType};
 """
 
 
-def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *, observations=None, catalog=None, target='en', plural_suffixes=None, inline_skeletons=(), static_inline_texts=()) -> bytes:
+def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *, observations=None, catalog=None, target='en', plural_suffixes=None, inline_skeletons=(), static_inline_texts=(), dynamic_candidates=(), dynamic_sources=None, event_candidates=(), career_local_candidates=()) -> bytes:
     import versus_outcome
     whole = {}
     patterns = []
     inline_rules = {}
     timeline_rules = {}
     calendar_categories = {}
+    calendar_rules = {}
+    communication_rule = None
     versus_rules = {}
     versus_enums = {}
     inline_sources = {source for _, source in inline_skeletons}
     line_aliases = {}
     for item, value in translated:
+        if item.key in ('renderer/PracticeDashboard/license status', 'renderer/PracticeDashboard/trust account',
+                        'renderer/PracticeDashboard/bar probation'):
+            continue
+        if item.key == 'renderer/career/generated case caption':
+            continue
+        if item.key == 'renderer/CaseWorkspaceView/timeline event title':
+            continue
+        if item.key == 'renderer/career/report display' and (item.expanded or item.context == 'Career • document line'):
+            continue
+        if item.key in ('renderer/career/sentence display', 'renderer/career/case controls'):
+            continue
+        if item.key == 'renderer/status/display':
+            continue
+        if item.key == 'renderer/ExhibitArtView/printed label':
+            continue
+        if item.key == 'renderer/Main game/ledger description':
+            continue
+        if item.key in ('renderer/career/visible evidence tag', 'renderer/career/visible evidence type'):
+            continue
+        if item.key == 'renderer/PracticeDashboard/hearing schedule' and item.source in ('{0} {1}', '{0} {1} ({2})'):
+            continue
+        if item.key == 'renderer/Main game/communication duration':
+            communication_rule = value
+            continue
+        if item.key == 'renderer/PracticeDashboard/calendar accessibility':
+            calendar_rules[item.source] = value
+            continue
         enum_prefix = 'renderer/VersusApp/visible enum/'
         if item.key.startswith(enum_prefix):
             versus_enums[item.key[len(enum_prefix):] + '\0' + item.source] = value
@@ -1720,12 +2190,85 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
         f'export * from {json.dumps(import_path)};\n'
     ).encode("utf-8")
     import jury_elements
-    payload = {"whole": list(whole.items()), "templates": patterns, "inlineRules": list(inline_rules.items()), "inlineSkeletons": list(inline_skeletons), "timelineRules": list(timeline_rules.items()), "calendarCategories": list(calendar_categories.items()), "versusRules": list(versus_rules.items()), "versusEnums": list(versus_enums.items()), "juryElementRules": jury_elements.aliases(translated)}
+    dynamic_keys = {'renderer/VersusApp/court introduction', 'renderer/VersusApp/evidence argument'}
+    dynamic_translations = {item.source: value for item, value in translated}
+    dynamic_rules = [(item.source, _PLACEHOLDER.split(item.source), dynamic_translations.get(item.source), item.key, item.variable_types)
+                     for item in dynamic_candidates if item.key in dynamic_keys and item.expanded]
+    dynamic_rules.sort(key=lambda x: -sum(map(len, x[1])))
+    def scoped_aliases(kind):
+        # Domain membership is gathered before source deduplication. The
+        # retained candidate can therefore come from a different screen.
+        domain = (dynamic_sources or {}).get(kind, set())
+        translations_by_source = defaultdict(set)
+        for item, value in translated:
+            if not item.expanded and item.source in domain:
+                translations_by_source[item.source].add(value)
+        aliases = defaultdict(set)
+        for source, values in translations_by_source.items():
+            if len(values) == 1:
+                aliases[source.lower()].add((source, next(iter(values))))
+        return [(key, next(iter(values))[1]) for key, values in aliases.items() if len(values) == 1]
+    dynamic_labels = scoped_aliases('label')
+    dynamic_titles = scoped_aliases('title')
+    dynamic_objections = scoped_aliases('objection')
+    import planner_display
+    planner_actions = planner_display.aliases(translated, (dynamic_sources or {}).get('planner_action', set()))
+    evidence_tags = planner_display.aliases(translated, (dynamic_sources or {}).get('evidence_tag', set()))
+    import career_evidence_tags
+    evidence_types = career_evidence_tags.type_aliases(translated, (dynamic_sources or {}).get('evidence_type', set()))
+    planner_deadlines = planner_display.deadline_rules(translated)
+    payload = {"evidenceTags": evidence_tags, "evidenceTypes": evidence_types, "plannerActions": planner_actions, "plannerDeadlines": planner_deadlines, "dynamicObjections": dynamic_objections, "dynamicLabels": dynamic_labels, "dynamicTitles": dynamic_titles, "dynamicRules": dynamic_rules, "whole": list(whole.items()), "templates": patterns, "inlineRules": list(inline_rules.items()), "inlineSkeletons": list(inline_skeletons), "timelineRules": list(timeline_rules.items()), "calendarCategories": list(calendar_categories.items()), "calendarRules": list(calendar_rules.items()), "versusRules": list(versus_rules.items()), "versusEnums": list(versus_enums.items()), "juryElementRules": jury_elements.aliases(translated)}
+    event_sources = {item.source for item in event_candidates}
+    payload['eventPatterns'] = [_PLACEHOLDER.split(item.source) for item, value in translated
+                                if item.source in event_sources and item.expanded]
+    payload['eventSuffixes'] = [_PLACEHOLDER.split(item.source)[0] for item in event_candidates
+                                if item.key.endswith('/planner suffix') and item.expanded
+                                and any(other.source == item.source for other, _ in translated)]
+    payload['communicationRule'] = communication_rule
+    import sentence_display, case_controls
+    payload['sentenceRules'] = sentence_display.rules(translated)
+    payload['sentenceEnvelopeRules'] = sentence_display.envelope_rules(translated)
+    payload['caseControlRules'] = case_controls.rules(translated)
+    import scoped_meaning
+    payload['scopedMeanings'] = scoped_meaning.rules(translated)
+    import short_display
+    payload['crossParts'] = short_display.aliases(translated, dynamic_sources or {})
+    import trial_composites
+    payload['trialPeopleRules'] = trial_composites.rules(translated)
+    import report_display
+    payload['reportRules'] = report_display.rules(translated)
+    payload['reportDocumentRules'] = report_display.document_rules(translated)
+    import status_display
+    payload['statusDomains'] = status_display.aliases(translated, (dynamic_sources or {}).get('status_domains', {}))
+    import indirect_messages
+    payload['bailSummaryRules'] = indirect_messages.bail_rules(translated)
+    import career_display
+    payload['careerCaptionRules'] = career_display.rules(translated)
+    timeline_titles = (dynamic_sources or {}).get('timeline_planner_titles', set()) | (dynamic_sources or {}).get('timeline_event_titles', set())
+    payload['timelineEventTitles'] = planner_display.aliases(translated, timeline_titles)
+    payload['timelinePlannerTitles'] = sorted((dynamic_sources or {}).get('timeline_planner_titles', set()))
+    import printed_evidence
+    payload['printedLabels'] = printed_evidence.aliases(translated, (dynamic_sources or {}).get('printed_evidence', set()))
+    import finance_display
+    payload['financeNames'], payload['financeTemplates'], payload['financeOuter'] = finance_display.rules(
+        translated, (dynamic_sources or {}).get('finance_names', set()),
+        (dynamic_sources or {}).get('finance_templates', set()))
+    import career_schedule
+    payload['hearingScheduleRules'] = career_schedule.rules(translated)
+    title_sources = {item.source for item in career_local_candidates if item.key == 'renderer/ArraignmentOverlay/recorded appearance title' and item.expanded == ('{0}',)}
+    payload['appearanceTitles'] = [(item.source, value) for item, value in translated if item.source in title_sources]
+    note_sources = {item.source for item in career_local_candidates if item.key == 'renderer/ArraignmentOverlay/recorded hearing outcome' and item.expanded}
+    payload['appearanceNotePatterns'] = [_PLACEHOLDER.split(item.source) for item, value in translated if item.source in note_sources]
     body = _RENDERER
+    import calendar_accessibility
     import versus_display
     import versus_enums as versus_enums_module
     import quoted_display
-    body = jury_elements.RENDERER + quoted_display.RENDERER + versus_enums_module.RENDERER + versus_display.RENDERER + versus_outcome.RENDERER + body
+    import career_enum_display
+    import career_evidence_tags
+    import trial_composites
+    body = scoped_meaning.RENDERER + case_controls.RENDERER + sentence_display.RENDERER + short_display.RENDERER + trial_composites.RENDERER + report_display.RENDERER + status_display.RENDERER + indirect_messages.RENDERER + career_display.RENDERER + printed_evidence.RENDERER + finance_display.RENDERER + career_schedule.RENDERER + career_evidence_tags.RENDERER + career_enum_display.RENDERER + planner_display.RENDERER + calendar_accessibility.RENDERER + jury_elements.RENDERER + quoted_display.RENDERER + versus_enums_module.RENDERER + versus_display.RENDERER + versus_outcome.RENDERER + body
+    body = body.replace('  const dynamic = dynamicDisplay(value);', '  const planner = plannerDisplay(value);\n  if (planner !== undefined) return planner;\n  const dynamic = dynamicDisplay(value);', 1)
     if target.lower().startswith('zh'):
         import live_extra
         body = live_extra.DATE_RENDERER + body
@@ -1777,6 +2320,7 @@ function translated(factory) {''')
                 by_source[item.source].add(value.strip())
         options = [{**item, 'translation': next(iter(by_source[item['name']])) if len(by_source[item['name']]) == 1 else ''} for item in catalog]
         body += charge_ui.javascript(options, target)
+    body += "\nexport {careerWitnessRole, careerChain, printedLayout, printedFit, printedScale, statusLabel, statusMusic, statusMilestone, statusSuggestion, statusShort, statusObjection, trialGlossaryParts, trialGlossaryFind, trialPeopleDescription, crossPart};\n"
     return renderer + b"const localization = " + _json_bytes(payload) + b";\n" + body.encode("utf-8")
 
 
@@ -1889,6 +2433,7 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
         vendor = next(iter(scanned._imports.values()))[0][2]
         facade = _localization(vendor, prepared, observations=list(scanned._candidates.values()) if collect_runtime else None,
                                catalog=scanned._charge_catalog, target=target, plural_suffixes=scanned._plural_suffixes,
+                               dynamic_candidates=scanned._dynamic_candidates, dynamic_sources=scanned._dynamic_sources, event_candidates=scanned._event_candidates, career_local_candidates=scanned._career_local_candidates,
                                inline_skeletons=scanned._inline_skeletons, static_inline_texts=scanned._static_inline_texts)
         _parse(facade, _FACADE)
         replacements[_FACADE] = facade
@@ -1911,13 +2456,31 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
                                                   lambda root, source: (aliases, []), _jsx_parts, _FACADE_NAME)
                     except ValueError:
                         pass  # Unknown game structure: retain the original charge control.
+                import career_evidence_tags
+                data = career_evidence_tags.patch(data, name)
                 import search_patch
                 data = search_patch.patch(data, name, _FACADE_NAME)
                 import trial_input
                 data = trial_input.patch(data, name, target)
+                import short_display
+                data = short_display.patch(data, name)
+                import status_display
+                data = status_display.patch(data, name)
+                import scoped_meaning
+                data = scoped_meaning.patch(data, name)
+                import notification_localize
+                data = notification_localize.patch(data, name)
+                import career_display
+                data = career_display.patch(data, name)
+                import printed_evidence
+                data = printed_evidence.patch(data, name)
+                import career_enum_display
+                data = career_enum_display.patch(data, name)
                 import versus_enums
                 data = versus_enums.patch(data, name)
                 data = glossary_patch.patch(data, name, _FACADE_NAME)
+                import trial_composites
+                data = trial_composites.patch(data, name, _parse, _walk, _FACADE_NAME)
                 data = _tutorial_dom_text(data, name)
                 _parse(data, name)
                 replacements[name] = data

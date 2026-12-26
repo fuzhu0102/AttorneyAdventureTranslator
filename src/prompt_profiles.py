@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import engine
 import messages
+import prompt_legacy_v017
 
 _KEYS = ('prompt', 'review_prompt', 'glossary')
 _PRESET_SUFFIXES = (
@@ -25,18 +26,22 @@ def _comparison(value):
 
 
 def normalize(value):
-    """Normalize line endings and known built-ins without altering custom text."""
+    """Upgrade exact known built-ins without altering custom text."""
     value = value if isinstance(value, dict) else {}
     prompt = _text(value.get('prompt'), engine.DEFAULT_PROMPT)
     for zh, en in _PRESET_SUFFIXES:
-        builtin = (engine.DEFAULT_PROMPT + zh, engine.LEGACY_DEFAULT_PROMPT + zh,
+        builtin = (engine.V016_PROMPT + zh, messages.V016_PROMPT_EN + en,
+                   prompt_legacy_v017.DEFAULT_PROMPT + zh, prompt_legacy_v017.DEFAULT_PROMPT_EN + en,
+                   engine.DEFAULT_PROMPT + zh, engine.LEGACY_DEFAULT_PROMPT + zh,
                    messages.DEFAULT_PROMPT_EN + en, messages.LEGACY_DEFAULT_PROMPT_EN + en)
-        if _comparison(prompt) in tuple(_comparison(item) for item in builtin):
+        if prompt in builtin:
             prompt = engine.DEFAULT_PROMPT + zh
             break
     review = _text(value.get('review_prompt'), engine.DEFAULT_REVIEW_PROMPT)
-    if _comparison(review) in tuple(_comparison(item) for item in (engine.LEGACY_DEFAULT_REVIEW_PROMPT,
-                                   messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN, messages.DEFAULT_REVIEW_PROMPT_EN)):
+    if review in (engine.V016_REVIEW_PROMPT,
+                                   messages.V016_REVIEW_PROMPT_EN, engine.LEGACY_DEFAULT_REVIEW_PROMPT,
+                                   messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN, messages.DEFAULT_REVIEW_PROMPT_EN,
+                                   prompt_legacy_v017.DEFAULT_REVIEW_PROMPT, prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN):
         review = engine.DEFAULT_REVIEW_PROMPT
     return {'prompt': prompt, 'review_prompt': review, 'glossary': _text(value.get('glossary'))}
 
@@ -60,10 +65,10 @@ def migrate(settings):
         models = {}
 
     groups, signatures, aliases = {}, {}, {}
-    default_signature = tuple(_comparison(normalize({})[key]) for key in _KEYS)
+    default_signature = tuple(normalize({})[key] for key in _KEYS)
     def add(name, value, *, merge):
         text = normalize(value)
-        signature = tuple(_comparison(text[k]) for k in _KEYS)
+        signature = tuple(text[k] for k in _KEYS)
         if merge and signature in signatures:
             return signatures[signature]
         base = '默认' if merge and signature == default_signature else _base_name(name)

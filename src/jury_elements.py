@@ -16,8 +16,10 @@ def aliases(translated):
 
 RENDERER = r'''
 const juryElementRules = new Map(localization.juryElementRules || []);
-function juryElements(value) {
-  if (typeof value !== 'string' || value.length > 8192 || !value.includes('(1) that ')) return value;
+function juryElements(original, value) {
+  if (typeof original !== 'string' || typeof value !== 'string' || original.length > 8192 || value.length > 8192
+      || !original.startsWith('To convict, each of the following must be proved beyond a reasonable doubt: (1) that ')
+      || !original.endsWith('. If any element has not been proved, you must return a verdict of not guilty on this count.')) return value;
   return value.replace(/\((\d+)\) (that [^;。\n]+?)(?=; \(\d+\) |\. |\.$|。|$)/g,
     (whole, number, source) => juryElementRules.has(source)
       ? '(' + number + ') ' + juryElementRules.get(source) : whole);

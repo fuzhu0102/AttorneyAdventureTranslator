@@ -4,6 +4,7 @@ import subprocess
 import unittest
 
 import case_values
+import career_schedule
 import game
 
 
@@ -37,9 +38,9 @@ class CaseValuesTests(unittest.TestCase):
         rules = [([base, suffix], ['实验室：', 0, '。'], 1, 0),
                  (['', rush], [0, ' 加急。'], 1, 1)]
         js = 'const localization=' + json.dumps({'whole': [], 'templates': rules}) + ';\n'
-        js += game._RENDERER.replace('export function localize', 'function localize').split('export const j =')[0]
+        js += career_schedule.RENDERER + game._RENDERER.replace('export function localize', 'function localize').split('export const j =')[0]
         js += '\nconsole.log(JSON.stringify([localize(' + json.dumps(base + '1.5 grams' + suffix) + '),localize(' + json.dumps(base + '1.5 grams' + suffix + rush) + ')]));'
-        result = subprocess.run(['node', '-e', js], capture_output=True, text=True, encoding="utf-8", check=True)
+        result = subprocess.run(['node', '-'], input=js, capture_output=True, text=True, encoding="utf-8", check=True)
         self.assertEqual(json.loads(result.stdout), ['实验室：1.5 grams。', '实验室：1.5 grams。 加急。'])
 
 if __name__ == '__main__':

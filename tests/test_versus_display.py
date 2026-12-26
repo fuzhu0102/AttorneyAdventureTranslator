@@ -57,6 +57,29 @@ assert.ok(j.jsx('p',{className:cls,children:delgado}).props.children.includes('D
 ''', encoding='utf8')
             subprocess.run(['node', str(root / 'test.mjs')], check=True)
 
+    def test_capture_waits_for_final_statement(self):
+        def item(source, key, placeholders=()):
+            return game._Candidate(source, 'test', key, placeholders, 2, 1)
+        core = item(versus_display.CHARGING, 'renderer/VersusApp/generated case file', ('{0}', '{1}', '{2}'))
+        broad = item('The State {0}. {1}', 'other', ('{0}', '{1}'))
+        records = [(core, '控告{0}犯{1}，地点{2}。'), (broad, '州{0}。{1}'),
+                   (item('Theft','charge'), '盗窃'), (item('District Court','court'), '地区法院')]
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/'package.json').write_text('{"type":"module"}')
+            (root/'vendor.js').write_text('export const j={jsx:(t,p)=>({type:t,props:p}),jsxs:(t,p)=>({type:t,props:p})};')
+            (root/'facade.js').write_bytes(game._localization('./vendor.js', records, observations=[broad]))
+            (root/'test.mjs').write_text(r'''import assert from 'node:assert/strict';
+import {j} from './facade.js';
+const out=[]; globalThis.attorneyTranslationCapture={record:x=>out.push(x)};
+const cls='text-sm text-[var(--color-text-primary)] leading-relaxed mb-4';
+const source='The State charges Alex Tran with Theft in District Court. The defendant has entered a plea of not guilty and the matter is set for trial.';
+assert.equal(j.jsx('p',{className:cls,children:source}).props.children,'控告Alex Tran犯盗窃，地点地区法院。');
+await new Promise(resolve=>setTimeout(resolve,1200));
+assert.equal(out.filter(x=>x.kind==='failed').length,0);
+''',encoding='utf8')
+            subprocess.run(['node',str(root/'test.mjs')],check=True)
+
     def test_candidates_require_real_structure(self):
         dest = {}
         data = b'const a=`The State charges ${x} with ${y} in ${z}.`;const b=`The State relies principally on ${x}.`;'

@@ -36,6 +36,31 @@ def candidates(root, data, walk, name, literal, scope, jsx_parts, aliases):
                 val=pair.child_by_field_name('value')
                 if val is not None and val.type=='identifier' and name(val,data) in bindings:
                     components.setdefault((scope_id,ident),set()).add(bindings[name(val,data)])
+    def branch_lookups(node):
+        """Visit only expression positions that can contribute rendered text."""
+        if node is None: return
+        if node.type == 'subscript_expression':
+            yield node
+        elif node.type == 'ternary_expression':
+            yield from branch_lookups(node.child_by_field_name('consequence'))
+            yield from branch_lookups(node.child_by_field_name('alternative'))
+        elif node.type in ('parenthesized_expression', 'array'):
+            for child in node.named_children:
+                yield from branch_lookups(child)
+        elif node.type == 'binary_expression':
+            operator = node.child_by_field_name('operator')
+            op = data[operator.start_byte:operator.end_byte] if operator is not None else b''
+            if op == b'??':
+                yield from branch_lookups(node.child_by_field_name('left'))
+                yield from branch_lookups(node.child_by_field_name('right'))
+            elif op in (b'&&', b'||'):
+                yield from branch_lookups(node.child_by_field_name('right'))
+    def lookup_values(value):
+        table=resolve(value.child_by_field_name('object'))
+        if table is None or table.type!='object' or not table.named_children: return []
+        values=[p.child_by_field_name('value') for p in table.named_children if p.type=='pair']
+        if len(values)!=len(table.named_children) or not all(v is not None and v.type=='string' and literal(v,data) and len(literal(v,data)[0])<=240 for v in values): return []
+        return values
     for node in nodes:
         jsx=jsx_parts(node,data,aliases) if node.type=='call_expression' else None
         if jsx is None or jsx[1].type!='object': continue
@@ -51,12 +76,11 @@ def candidates(root, data, walk, name, literal, scope, jsx_parts, aliases):
             if pair.type!='pair': continue
             key=name(pair.child_by_field_name('key'),data); value=pair.child_by_field_name('value')
             if value is None: continue
-            if key in _VISIBLE and value.type=='subscript_expression':
-                table=resolve(value.child_by_field_name('object'))
-                if table is None or table.type!='object' or not table.named_children: continue
-                values=[p.child_by_field_name('value') for p in table.named_children if p.type=='pair']
-                if len(values)!=len(table.named_children) or not all(v is not None and v.type=='string' and literal(v,data) and len(literal(v,data)[0])<=240 for v in values): continue
-                for v in values: yield 'display lookup',v
+            if (key in _VISIBLE or key in component_fields) and value.type=='subscript_expression':
+                for v in lookup_values(value): yield ('display lookup instruction' if key == 'instruction' and key not in _VISIBLE else 'display lookup'), v
+            elif key in _VISIBLE or key in component_fields:
+                for branch in branch_lookups(value):
+                    for v in lookup_values(branch): yield 'display branch label', v
             if key in component_fields and value.type=='ternary_expression':
                 for v in (value.child_by_field_name('consequence'),value.child_by_field_name('alternative')):
                     if v is not None and v.type=='string' and literal(v,data): yield 'display property',v

@@ -434,7 +434,7 @@ def _translation_batches(scanned, pending, config, *, review=False):
     for entry in pending:
         neighbors = game.batch_context(scanned, [entry], depth) if depth else []
         refs = {(item["source"], item["context"]) for window in neighbors
-                for side in ("before", "after") for item in window[side]}
+                for side in ("before", "after", "related") for item in window.get(side, ())}
         new_context_size = sum(len(source) + len(context) + 24 for source, context in refs - references)
         source_size = len(entry["source"]) + (len(entry["translation"]) if review else 0)
         # Split large requests while keeping each entry's neighboring context intact.
@@ -838,7 +838,7 @@ class Project:
 
     def _save_reviews(self, batch, result, settings):
         references = {(item["source"], item["context"]) for window in settings.get("batch_context", ())
-                      for side in ("before", "after") for item in window[side]}
+                      for side in ("before", "after", "related") for item in window.get(side, ())}
         references.difference_update((entry["source"], entry["context"]) for entry in batch)
         accepted = 0
         with self._database() as db:

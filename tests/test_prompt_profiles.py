@@ -8,6 +8,7 @@ import backend
 import engine
 import messages
 import prompt_profiles
+import prompt_legacy_v017
 
 
 class PromptProfileTests(unittest.TestCase):
@@ -19,11 +20,28 @@ class PromptProfileTests(unittest.TestCase):
             'C':{'provider':'Ollama','prompt':'different','review_prompt':'复核','glossary':'术语'}}}
         before=copy.deepcopy(settings);result=prompt_profiles.migrate(settings)
         self.assertEqual(settings,before)
-        self.assertEqual(len(result['prompt_profiles']),2)
+        self.assertEqual(len(result['prompt_profiles']),3)
         self.assertEqual(result['prompt_profiles'][result['active_prompt_profile']]['prompt'],custom)
+        self.assertTrue(any(p['prompt']=='自定义\n第二行 保留' for p in result['prompt_profiles'].values()))
         self.assertEqual(result['profiles']['B']['protected_key'],'encrypted')
         self.assertFalse(any(k in result['profiles']['B'] for k in ('prompt','review_prompt','glossary')))
         self.assertEqual(prompt_profiles.migrate(result),result)
+
+    def test_beta10_exact_defaults_upgrade_custom_edits_do_not(self):
+        variants=((prompt_legacy_v017.DEFAULT_PROMPT,prompt_legacy_v017.DEFAULT_REVIEW_PROMPT),
+                  (prompt_legacy_v017.DEFAULT_PROMPT_EN,prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN),
+                  (engine.V016_PROMPT,engine.V016_REVIEW_PROMPT),
+                  (messages.V016_PROMPT_EN,messages.V016_REVIEW_PROMPT_EN))
+        for prompt,review in variants:
+            for zh,en in prompt_profiles._PRESET_SUFFIXES:
+                suffix=en if prompt in (prompt_legacy_v017.DEFAULT_PROMPT_EN,messages.V016_PROMPT_EN) else zh
+                with self.subTest(prompt=prompt[:10],suffix=suffix):
+                    upgraded=prompt_profiles.normalize({'prompt':prompt+suffix,'review_prompt':review})
+                    self.assertEqual(upgraded['prompt'],engine.DEFAULT_PROMPT+zh)
+                    self.assertEqual(upgraded['review_prompt'],engine.DEFAULT_REVIEW_PROMPT)
+                    for modified in (prompt+suffix+' ',(prompt+suffix).replace('\n','\r\n')):
+                        self.assertEqual(prompt_profiles.normalize({'prompt':modified})['prompt'],modified)
+                    self.assertEqual(prompt_profiles.normalize({'review_prompt':review+' '})['review_prompt'],review+' ')
 
     def test_existing_equal_new_profiles_are_not_merged(self):
         group={'prompt':'same','review_prompt':'','glossary':''}

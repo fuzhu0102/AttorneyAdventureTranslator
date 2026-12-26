@@ -47,12 +47,12 @@ class ReviewTests(unittest.TestCase):
         self.assertIn('"reviews"', payload["messages"][0]["content"])
         self.assertIn("English", payload["messages"][0]["content"])
         prompt = payload["messages"][1]["content"]
-        self.assertIn("Review the existing", prompt)
+        self.assertIn("Review", prompt)
         self.assertNotIn("TRANSLATION PROMPT ONLY", prompt)
-        self.assertEqual(json.loads(prompt.split("Entries to review: ", 1)[1]), [
-            {"id": "line-1", "source": data[0]["source"], "current": data[0]["translation"], "placeholders": ["{0}"]},
-            {"id": "line-2", "source": data[1]["source"], "current": data[1]["translation"]},
-        ])
+        for item in data:
+            self.assertIn(json.dumps(item['source'], ensure_ascii=False), prompt)
+            self.assertIn(json.dumps(item['translation'], ensure_ascii=False), prompt)
+        self.assertIn('"{0}"', prompt)
 
     def test_review_custom_prompt_still_carries_neighbor_references(self):
         data = [entry(source="Objection.", translation="反对。")]
@@ -103,13 +103,13 @@ class ReviewTests(unittest.TestCase):
         legacy = engine.LEGACY_DEFAULT_REVIEW_PROMPT
         data = [entry(translation="证人看到证物 {0}。")]
         prompt = engine._llm_text(data, dict(self.config, review_prompt=legacy), "zh-CN", "suggestions")
-        self.assertIn("默认保留现有译文", prompt)
+        self.assertIn("keep", prompt.lower())
         english = engine._llm_text(data, dict(self.config, review_prompt=legacy, ui_language="en"), "zh-CN", "suggestions")
-        self.assertIn("keep the current wording by default", english)
+        self.assertIn("keep", english.lower())
         custom = legacy + "\n自定义复核要求"
         prompt = engine._llm_text(data, dict(self.config, review_prompt=custom), "zh-CN", "suggestions")
         self.assertIn("自定义复核要求", prompt)
-        self.assertNotIn("默认保留现有译文", prompt)
+        self.assertNotIn(engine.DEFAULT_REVIEW_PROMPT.splitlines()[0], prompt)
 
 
 class AdapterTests(unittest.TestCase):

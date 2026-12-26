@@ -150,14 +150,8 @@ def normalize_profile(source: object) -> dict:
     normalized["review_scope"] = scope if scope in ("single", "segment") else "single"
     for name, (low, high, default) in PROFILE_NUMBERS.items():
         normalized[name] = bounded_int(source, name, default, low, high)
-    prompt = profile_text(source.get("prompt"), engine.DEFAULT_PROMPT)
-    builtin = BUILTIN_PRESETS.get(prompt)
-    normalized["prompt"] = preset_text(builtin, "zh-CN") if builtin else prompt
-    review_prompt = profile_text(source.get("review_prompt"), engine.DEFAULT_REVIEW_PROMPT)
-    review_defaults = (engine.LEGACY_DEFAULT_REVIEW_PROMPT, messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN,
-                       messages.DEFAULT_REVIEW_PROMPT_EN)
-    normalized["review_prompt"] = engine.DEFAULT_REVIEW_PROMPT if review_prompt in review_defaults else review_prompt
-    normalized["glossary"] = profile_text(source.get("glossary"))
+    import prompt_profiles
+    normalized.update(prompt_profiles.normalize(source))
     return normalized
 
 

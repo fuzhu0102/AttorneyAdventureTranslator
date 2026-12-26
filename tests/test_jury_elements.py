@@ -28,7 +28,15 @@ const list='(1) that the defendant possessed a controlled substance; (2) that th
 const title={type:'span',props:{children:'Count'}};
 const out=j.jsxs('li',{children:[title,' ',intro+list]}).props.children;
 assert.equal(out[0],title); assert.ok(out[2].includes('(1) 被告持有受控物质; (2) 该物质确属受控物质; (3) 被告意图交付该物质.'));
-assert.equal(j.jsx('p',{children:intro+list}).props.children,intro+list);
+for (const tag of ['p','span','div']) {
+ const props=tag==='div'?{className:'text-slate-300',children:intro+list}:{children:intro+list};
+ const rendered=j.jsx(tag,props).props.children;
+ assert.ok(rendered.includes('(1) 被告持有受控物质; (2) 该物质确属受控物质; (3) 被告意图交付该物质.'));
+}
+assert.equal(j.jsx('textarea',{children:intro+list}).props.children,intro+list);
+assert.equal(j.jsx('div',{role:'textbox',children:intro+list}).props.children,intro+list);
+const truncated=intro+list.replace(' If any element has not been proved, you must return a verdict of not guilty on this count.','');
+assert.equal(j.jsx('div',{children:truncated}).props.children,truncated);
 const unknown=intro+'(1) that the defendant possessed an unknown item.';
 assert.equal(j.jsxs('li',{children:[title,' ',unknown]}).props.children[2],unknown);
 ''', encoding='utf8')

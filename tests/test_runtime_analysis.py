@@ -2,6 +2,8 @@ import unittest
 import json
 import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 import game
 import runtime_analysis
 
@@ -42,7 +44,10 @@ class AnalysisTests(unittest.TestCase):
         body = game._localization('./ignored.js', [(candidate, '等待 {0} 天。')]).decode()
         body = body[body.index('const localization'):].replace('export function localize', 'function localize').split('export const j =')[0]
         body += '\nconsole.log(JSON.stringify([localize("Wait 3 days."),localize("Wait many long days.")]));'
-        out = subprocess.run(['node', '-e', body], capture_output=True, text=True, encoding='utf-8', check=True)
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / 'renderer.js'
+            script.write_text(body, encoding='utf-8')
+            out = subprocess.run(['node', str(script)], capture_output=True, text=True, encoding='utf-8', check=True)
         self.assertEqual(json.loads(out.stdout), ['等待 3 天。', 'Wait many long days.'])
 
     def test_variables_and_count_aggregation(self):

@@ -12,7 +12,7 @@ Context: {context}
 Glossary: {glossary}
 Entries: {text}"""
 
-DEFAULT_PROMPT_EN = """Localize Attorney Adventure from {source_language} into {target_language}. Players rely on the wording to decide who can act, under what conditions, by when, and what the evidence establishes.
+V016_PROMPT_EN = """Localize Attorney Adventure from {source_language} into {target_language}. Players rely on the wording to decide who can act, under what conditions, by when, and what the evidence establishes.
 
 Use each source as authority. Identify the function of the line from the scene and nearby sources. Apply glossary terms only in the matching sense. Treat draft and previous as fallible. Never insert nearby facts, deductions or gameplay advice.
 • Follow the US legal setting. Distinguish police recommendations, prosecution decisions and convictions. Distinguish offering evidence, admission, exclusion and evidentiary weight. Preserve speakers, hearsay, negation, uncertainty, contradictions and slips. Leave allegations as allegations.
@@ -35,7 +35,7 @@ Context: {context}
 Glossary: {glossary}
 Entries to review: {text}"""
 
-DEFAULT_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure translation from {source_language} into {target_language}. Compare source and current for each id and keep the current wording by default (keep). An entire batch can be keep. Use context only to resolve meaning.
+V016_REVIEW_PROMPT_EN = """Review the existing Attorney Adventure translation from {source_language} into {target_language}. Compare source and current for each id and keep the current wording by default (keep). An entire batch can be keep. Use context only to resolve meaning.
 
 Would a player take a different action, misunderstand a fact or miss a deadline? Check each entry for:
 • A change in actor, role or legal effect. Distinguish recommendations, charges and convictions, evidence offered or admitted, exclusion and weight. Preserve hearsay, negation and uncertainty.
@@ -50,6 +50,10 @@ Scene: {scene}
 Context: {context}
 Glossary: {glossary}
 Entries to review: {text}"""
+
+from prompt_defaults import DEFAULT_PROMPT_EN
+
+from prompt_defaults import DEFAULT_REVIEW_PROMPT_EN
 
 
 _EXACT = {
