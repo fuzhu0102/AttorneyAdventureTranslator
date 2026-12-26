@@ -1,14 +1,19 @@
-# Attorney Adventure 汉化器 v0.1.8
+# Attorney Adventure 汉化器 v0.1.8.1
 
 这是专门给 Steam 版 **Attorney Adventure** 做的 Windows 汉化器。游戏安装目录也可能叫 **Alien Attorney Adventure**。它可以翻译菜单、剧情和庭审文本，保存你改过的译文，在游戏更新后接着翻译新内容。
 
-[下载 Windows 版](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/latest) · [第一次使用](#第一次使用) · [当前局限](#当前局限) · [English](#english-quick-start)
+[下载 Windows 版](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/latest) · [导入简中译文包](#导入简中译文包) · [自己翻译](#自己翻译) · [当前局限](#当前局限) · [English](#english-quick-start)
 
-**下载的 EXE 是翻译工具。** 首次使用需要选择翻译服务，自己生成译文。使用在线服务会把待译文本和相关上下文发送给服务商，可能产生费用或消耗订阅额度。
+**想直接玩中文版，可以先导入现成译文。** v0.1.8.1 起支持共享译文包。导入和安装都在本机完成，无需登录翻译服务或填写密钥。
 
-v0.1.8 改进了庭审、日程和案件报告中动态文字的识别。翻译和复核时，程序会尽量说明数字代表什么、界面操作会带来什么结果。现在也可以从文件导入术语表。
+## 导入简中译文包
 
-**从旧版升级**　把新版 EXE 放到原来的文件夹，保留 `config.json` 和 `translation-memory`。打开新版后依次点击「扫描游戏」「开始翻译」，补齐新增内容。退出游戏，再点「安装到游戏」。能匹配的旧译文和自定义提示词会保留。
+1. 在[发布页](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/tag/v0.1.8.1)的 **Assets** 下下载 [汉化器 EXE](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/AttorneyAdventureTranslator-v0.1.8.1.exe) 和 [简中译文包 zh-CN.json](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/zh-CN.json)。从旧版升级时，把新版 EXE 放在原来的文件夹，保留 `config.json` 和 `translation-memory`。
+2. 打开新版汉化器，在「工作台」选择游戏安装目录，译入语言选「简体中文」，点击「扫描游戏」。
+3. 打开「译文库」→「导入译文库…」，选择下载的 `zh-CN.json` 并确认。请勿选「导入术语表」。
+4. 退出游戏，点击「安装到游戏」，再从 Steam 启动。可以直接使用已导入的译文，剩余英文可以日后再补。
+
+共享包收录 **14,718 条**简中译文，未经逐条人工校对。游戏版本不同，实际匹配数可能不同。共享包只填空缺，已有译文和锁定条目都会保留。重复导入时显示 0 条也可能是因为能匹配的条目都已有译文。自己用「导出译文库」生成的个人备份仍会在导入时更新匹配的未锁定译文。
 
 ## 当前局限
 
@@ -17,9 +22,11 @@ v0.1.8 改进了庭审、日程和案件报告中动态文字的识别。翻译�
 - **自动复核会漏掉错误，也可能只改措辞。** 升级并重新扫描不会自动修正已有译文。发现问题时，可在「译文库」选中相关条目重译，或双击修改后锁定。使用复核时，请先对照原文，再决定是否应用建议。
 - **中文输入和搜索只在部分界面生效。** 遇到无法识别的罪名或搜索词，可改用目录中的英文原名。警方建议来自游戏本身，汉化器不会替你判断哪项指控成立。
 
-## 第一次使用
+## 自己翻译
 
-1. 在下载页的 **Assets** 下选择 `AttorneyAdventureTranslator-v0.1.8.exe`，放进你可以写入的普通文件夹，双击打开。左下角可以切换简体中文和英语界面。
+想补译空缺或自行翻译时，再设置翻译服务。使用在线服务会把待译文本和相关上下文发送给服务商，可能产生费用或消耗订阅额度。
+
+1. 把下载的 EXE 放进你可以写入的普通文件夹，双击打开。左下角可以切换简体中文和英语界面。
 2. 在「工作台」选择游戏安装目录，把译入语言设为「简体中文」，点击「扫描游戏」。找不到游戏目录时，可以在 Steam 库里右键游戏，选择「管理 → 浏览本地文件」。
 3. 到「服务与设置」选择翻译服务，按界面提示登录或填写该服务提供的密钥。使用「ChatGPT 订阅」时，在浏览器中完成授权，再回到汉化器选择模型。翻译会使用账号可用的订阅用量，可点「管理用量」查看。点击「测试连接」可以先试译一句。模型配置方案和提示词方案各有自己的「保存」按钮，需要分别保存；保存后相应状态显示绿色「·已保存」。鼠标停在带圈的问号上可以查看详细说明。
 4. 回到工作台，点击「开始翻译」。进度栏会在有足够数据后显示预计完成时间。需要离开时，点击「暂停」，等程序确认后关闭。已完成的译文会保留，下次可以接着翻译。
@@ -71,7 +78,9 @@ v0.1.8 改进了庭审、日程和案件报告中动态文字的识别。翻译�
 
 ## English quick start
 
-[Download for Windows](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/latest). The EXE generates translations using a service you choose. Online services receive the text and its context and may charge you or use your subscription quota.
+[Download for Windows](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/latest). To play in Simplified Chinese, download the EXE and [zh-CN.json](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/zh-CN.json). In v0.1.8.1 or later, choose Simplified Chinese, scan the game, open **Translation memory → Import memory…** and select the JSON file. Close the game and install the patch. No translation account is required for these steps.
+
+The shared pack contains 14,718 machine-translated entries. It fills matching empty entries only. Personal backups can still replace matching unlocked translations. Game versions may differ and the pack has not been fully proofread. To translate missing entries, choose a service. Online services receive the text and its context and may charge you or use your subscription quota.
 
 ### Current limitations
 

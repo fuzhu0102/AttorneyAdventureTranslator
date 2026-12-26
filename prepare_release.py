@@ -18,10 +18,11 @@ PACKAGES = (
 
 
 def windows_version(version: str) -> tuple[int, int, int, int]:
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?", version)
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:(?:\.(\d+))|(?:-beta\.(\d+)))?", version)
     if not match:
         raise ValueError(f"Invalid application version: {version}")
-    number = tuple(int(part or 0) for part in match.groups())
+    major, minor, patch, revision, beta = match.groups()
+    number = tuple(int(part or 0) for part in (major, minor, patch, revision or beta))
     if any(part > 65535 for part in number):
         raise ValueError(f"Windows version component exceeds 65535: {version}")
     return number

@@ -746,7 +746,7 @@ class Project:
         return db.execute("SELECT count(*) FROM reviews WHERE lang=? AND version=? AND status='queued'",
                           self._review_key).fetchone()[0]
 
-    def _commit(self, updates, *, manual=False):
+    def _commit(self, updates, *, manual=False, only_empty=False):
         accepted = []
         skipped = []
         with self._database() as db:
@@ -757,10 +757,14 @@ class Project:
                     locked = False
                 else:
                     _check(entry, text)
+                    condition = ("memory.locked=0 AND (memory.translation IS NULL OR memory.translation='') "
+                                 "AND memory.source=excluded.source" if only_empty
+                                 else "memory.locked=0 OR ?")
+                    params = (self.target, key, entry["source"], entry["key"], text, int(locked))
                     cursor = db.execute("""INSERT INTO memory VALUES (?,?,?,?,?,?)
                         ON CONFLICT(lang,id) DO UPDATE SET translation=excluded.translation,
-                        locked=excluded.locked WHERE memory.locked=0 OR ?""",
-                        (self.target, key, entry["source"], entry["key"], text, int(locked), manual))
+                        locked=excluded.locked WHERE """ + condition,
+                        params if only_empty else (*params, manual))
                     if not cursor.rowcount:
                         if not manual:
                             skipped.append(key)
@@ -768,14 +772,15 @@ class Project:
                 accepted.append((entry, text, locked))
             db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
                            ((self.target, self.scan.fingerprint, x["id"]) for x, _, _ in accepted))
-            if skipped:
+            if skipped and not only_empty:
                 db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
                                ((self.target, self.scan.fingerprint, key) for key in skipped))
         for entry, text, locked in accepted:
             entry.update(translation=text, locked=bool(locked))
             self.unfinished_ids.discard(entry["id"])
-        for key in skipped:
-            self.unfinished_ids.discard(key)
+        if not only_empty:
+            for key in skipped:
+                self.unfinished_ids.discard(key)
         return len(accepted)
 
     def edit(self, id, translation, locked):
@@ -794,7 +799,42 @@ class Project:
         _write_json(self._export_path(path), {"language":self.target, "entries":rows})
 
     def import_memory(self, path):
-        obj = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        raw = Path(path).read_text(encoding="utf-8-sig")
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("译文包格式不正确。")
+                result[key] = value
+            return result
+
+        obj = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(obj, dict):
+            raise ValueError("译文包格式不正确。")
+        if "format" in obj:
+            if (set(obj) != {"format", "language", "entries"}
+                    or obj["format"] != "attorney-adventure-translations-v1"
+                    or not isinstance(obj["entries"], list)):
+                raise ValueError("译文包格式不正确。")
+            if obj["language"] != self.target:
+                raise ValueError("译文库语言与当前选择不一致。")
+            updates, seen = [], set()
+            for row in obj["entries"]:
+                if (not isinstance(row, dict) or set(row) != {"id", "translation"}
+                        or not isinstance(row["id"], str)
+                        or not re.fullmatch(r"[0-9a-f]{32}", row["id"])
+                        or row["id"] in seen):
+                    raise ValueError("译文包格式不正确。")
+                seen.add(row["id"])
+                text = row["translation"]
+                if not isinstance(text, str) or not text.strip() or "\0" in text:
+                    raise ValueError("译文为空或格式不正确。")
+                entry = self.by_id.get(row["id"])
+                if entry:
+                    _check(entry, text)
+                    if not entry["locked"] and not entry["translation"]:
+                        updates.append((row["id"], text, False))
+            return self._commit(updates, only_empty=True)
         if obj.get("language") != self.target:
             raise ValueError("译文库语言与当前选择不一致。")
         updates = []

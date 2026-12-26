@@ -2345,7 +2345,7 @@ class Window(QMainWindow):
     def import_memory(self) -> None:
         project = self.project
         path, _ = QFileDialog.getOpenFileName(self, tr("导入译文库"), "", tr("译文库 (*.json)"), options=QFileDialog.Option.DontUseNativeDialog)
-        if path and confirm(self, tr("导入译文库"), tr("导入会更新匹配的未锁定译文。锁定的译文会保留。"), tr("导入")):
+        if path and confirm(self, tr("导入译文库"), tr("共享译文包只补空白，个人备份会更新匹配的未锁定译文。锁定条目始终保留。"), tr("导入")):
             self.start_job("导入译文库", lambda job: project.import_memory(path), lambda count: self.memory_notice(tr("已导入 {count:,} 条译文。", count=count)))
 
     def export_memory(self) -> None:

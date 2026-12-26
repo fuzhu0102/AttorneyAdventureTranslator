@@ -135,6 +135,7 @@ _EXACT = {
     "找不到原版包。请通过 Steam 验证游戏文件。": "The original game package could not be found. Verify the game files in Steam.",
     "读取期间游戏文件发生变化，请重新扫描。": "The game files changed while they were being read. Scan again.",
     "请导出到游戏和程序数据目录以外的位置。": "Choose an export location outside the game and application data folders.",
+    "译文包格式不正确。": "The translation package has an invalid format.",
     "译文库语言与当前选择不一致。": "The translation memory uses a different target language from the current project.",
     "没有需要翻译的条目。": "There are no entries to translate.",
     "正在翻译首批文本…": "Translating the first batch…",
