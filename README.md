@@ -87,7 +87,7 @@ Collection is off by default. After turning it on or off, save the setting and r
 
 Open **Missed text → Read and analyze** to search records, inspect samples and counts, or ignore and restore records. Check suspected templates before adding them, then confirm separately before translating. Existing translations and locked entries are preserved.
 
-Records stay in `%APPDATA%\attorney-adventure\AttorneyAdventureTranslator`. Collection stops at 8 MiB without overwriting records. To resume, close the game, review the records and move the log to an archive folder.
+Raw missed text logs are written to `%APPDATA%\attorney-adventure\AttorneyAdventureTranslator`. Collection stops at 8 MiB without overwriting records. To resume, close the game, review the records and move the log to an archive folder. After you click **Read and analyze**, the analysis results and record copies are saved in `translation-memory/translations.db` in the portable folder so they can be kept across PCs. To clear collected data before migrating or sharing the portable folder, click **Clear records…** on the **Missed text** page at any time.
 
 </details>
 
@@ -98,10 +98,10 @@ Open **Settings → Open data folder** to find these files beside the EXE.
 | Item | Contents |
 | --- | --- |
 | `config.json` | Settings and saved profiles |
-| `translation-memory` | Translations, review suggestions and the original game backup |
+| `translation-memory` | Translations, review suggestions, analyzed missed text records and the original game backup |
 | `logs` | Diagnostics, also available in **Workspace → Run log…**. They exclude API keys, source text and translations. |
 
-When moving to another PC, copy `config.json` and `translation-memory` with the EXE. Sign in again or re-enter keys if needed. On first launch with an empty data folder, the app looks for older settings and translations in your Windows user directory.
+When moving to another PC, copy `config.json` and `translation-memory` with the EXE. Sign in again or re-enter keys if needed. On first launch with an empty data folder, the app looks for older settings and translations in your Windows user directory. Raw missed text logs stay in `%APPDATA%\attorney-adventure\AttorneyAdventureTranslator`; clicking **Read and analyze** copies the analyzed results and records into `translation-memory/translations.db` so they travel with the portable folder. Before migrating or sharing that folder, you can clear the collected records with **Missed text → Clear records…** at any time. **Clear records…** removes the analyzed records for the current game version and target language from `translation-memory/translations.db` in the portable folder. Saved translations and raw logs under `%APPDATA%` are not affected; if the raw log has not been moved, **Read and analyze** imports it again.
 
 Older custom prompts and glossaries appear in the prompt profile. Save it to keep imported edits. Unmodified built-in prompts update automatically.
 

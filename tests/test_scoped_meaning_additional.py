@@ -120,6 +120,17 @@ assert.equal(scopedMeaning('h3',{...props,children:'Back'}),undefined);
 '''
         subprocess.run(['node','-'],input=script,text=True,encoding='utf8',check=True)
 
+    def test_openness_patch_with_renamed_helper_and_keys(self):
+        source = b'const a={openness:"Open",authorityLean:"openness"};e.jsx("span",{title:o.label,children:fn9(K1)},K1);e.jsx("span",{children:fn9(K2)},K2);e.jsx("span",{children:fn9(K3)},K3);'
+        path = 'release/build/assets/TrialView-a.js'
+        patched = sm.patch(source, path)
+        self.assertNotEqual(patched, source)
+        self.assertEqual(patched.count(b'"data-aat-juror-openness":'), 3)
+        self.assertIn(b'"data-aat-juror-openness":K1==="openness",children:fn9(K1)', patched)
+        self.assertIn(b'"data-aat-juror-openness":K2==="openness",children:fn9(K2)', patched)
+        self.assertIn(b'"data-aat-juror-openness":K3==="openness",children:fn9(K3)', patched)
+        game._parse(patched, 'fixture')
+
     def test_character_accessibility_patch_requires_both_verified_buttons(self):
         center = b'e.jsx("button",{type:"button",onClick:()=>N(r),"aria-label":`${a}, ${C(r)}`,className:"avatar"})'
         tone = b'e.jsx("button",{type:"button",title:s.label,"aria-label":`${a}, ${s.label}`,"aria-pressed":P,"data-testid":`character-tone-${e}-${s.id}`})'

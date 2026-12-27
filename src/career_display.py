@@ -1,7 +1,90 @@
 """Display-only handling for verified career and courtroom composite fields."""
 import re
+from functools import lru_cache
+
+from tree_sitter import Language, Parser
+import tree_sitter_javascript
 
 CAPTION_KEY = 'renderer/career/generated case caption'
+
+
+@lru_cache(maxsize=1)
+def _language():
+    return Language(tree_sitter_javascript.language())
+
+
+def _parser():
+    return Parser(_language())
+
+
+def _walk(node):
+    todo = [node]
+    while todo:
+        current = todo.pop()
+        yield current
+        todo.extend(reversed(current.named_children))
+
+
+def _raw(data, node):
+    return data[node.start_byte:node.end_byte]
+
+
+def _string_value(data, node):
+    if node is None or node.type != 'string':
+        return None
+    raw = _raw(data, node)
+    if len(raw) < 2 or raw[:1] not in (b'"', b"'") or raw[-1:] != raw[:1]:
+        return None
+    if b'\\' in raw[1:-1]:
+        return None
+    return raw[1:-1]
+
+
+def _patch_index(data):
+    parser = _parser()
+    root = parser.parse(data).root_node
+    if root.has_error:
+        return data
+    sites = []
+    for node in _walk(root):
+        if node.type != 'object':
+            continue
+        pairs = []
+        for pair in node.named_children:
+            if pair.type != 'pair':
+                continue
+            key, value = pair.child_by_field_name('key'), pair.child_by_field_name('value')
+            if key is None or value is None:
+                continue
+            pairs.append((pair, _raw(data, key), value))
+        for index in range(len(pairs) - 1):
+            pair, key, value = pairs[index]
+            next_pair, next_key, children = pairs[index + 1]
+            if key != b'className' or next_key != b'children':
+                continue
+            if _string_value(data, value) != b'text-xs text-[var(--color-text-secondary)]':
+                continue
+            if children.type != 'call_expression':
+                continue
+            function = children.child_by_field_name('function')
+            args = children.child_by_field_name('arguments')
+            if function is None or function.type != 'identifier' or args is None or \
+                    len(args.named_children) != 2:
+                continue
+            charges, severity = args.named_children
+            if charges.type != 'member_expression' or severity.type != 'member_expression':
+                continue
+            charges_prop = charges.child_by_field_name('property')
+            severity_prop = severity.child_by_field_name('property')
+            if charges_prop is None or severity_prop is None or \
+                    _raw(data, charges_prop) != b'charges' or _raw(data, severity_prop) != b'severity':
+                continue
+            sites.append(next_pair)
+    if len(sites) != 1:
+        return data
+    target = sites[0]
+    result = data[:target.start_byte] + b'"data-aat-career-display":"severity",' + data[target.start_byte:]
+    return result if not parser.parse(result).root_node.has_error else data
 CAPTION_SOURCE = 'State of Blorshington v. {0}'
 
 
@@ -17,6 +100,8 @@ def rules(translated):
 def patch(data, path):
     """Mark specific JSX props; leave all stored values and inputs untouched."""
     base = path.rsplit('/', 1)[-1]
+    if re.fullmatch(r'index-[\w-]+\.js', base):
+        return _patch_index(data)
     patterns = []
     ident = rb'[A-Za-z_$][\w$]*'
     if re.fullmatch(r'CaseWorkspaceView-[\w-]+\.js', base):
@@ -28,8 +113,6 @@ def patch(data, path):
         patterns.append((rb'(className:"text-slate-200",)(children:' + ident + rb'\.suggestedCharges\.join\(", "\))', b'charges'))
     if re.fullmatch(r'TrialView-[\w-]+\.js', base):
         patterns.append((rb'(className:"trialview-modal__charges",)(children:' + ident + rb'\.charges\.map\([^)]*\)\.join\(", "\))', b'charges'))
-    if re.fullmatch(r'index-[\w-]+\.js', base):
-        patterns.append((rb'(className:"text-xs text-\[var\(--color-text-secondary\)\]",)(children:\$v\(' + ident + rb'\.charges,' + ident + rb'\.severity\))', b'severity'))
     if re.fullmatch(r'VersusApp-[\w-]+\.js', base):
         patterns.append((rb'(\.jsxs\("li",\{)(children:\[[^\[\]]{0,300}?" \xe2\x80\x94 ",' + ident + rb'\.name,", ",' + ident + rb'\.occupation\])', b'juror'))
     for pattern, kind in patterns:

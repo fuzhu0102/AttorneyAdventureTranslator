@@ -8,6 +8,20 @@ import quoted_display
 
 
 class CandidateTests(unittest.TestCase):
+    def test_dollar_identifiers_are_still_matched(self):
+        data = (br'$foo=(a,b)=>!a||!check(b)?a:a.replace(/x/g,"y").replace(/\bCrR (?=\d)/g,"CrRLJ ");'
+                b'$foo("Under CrR 6.3 the panel has been drawn. CrR 6.4(b) applies.",z.file.court);'
+                b'$foo("CrR 6.4(b): examination is for discovering a basis.",z.file.court);'
+                b'$labels={authorityLean:"Authority",punitiveness:"Punishment",empathyTarget:"Empathy",'
+                b'analyticalStyle:"Evidence",socialDesirability:"Guarded",leadership:"Leadership",bias:"Disposition"};'
+                b'$mapper=q=>{return $labels[q]??q};x.map($mapper).join(" \xc2\xb7 ")')
+        result = {}
+        quoted_display.collect('VersusApp', data, game._record, result)
+        sources = {key[0] for key in result}
+        self.assertEqual(len(sources), 11)
+        self.assertIn('Under CrRLJ 6.3 the panel has been drawn. CrRLJ 6.4(b) applies.', sources)
+        self.assertIn('Disposition', sources)
+
     def test_court_variants_and_closed_juror_labels(self):
         data = (br'foo=(a,b)=>!a||!check(b)?a:a.replace(/x/g,"y").replace(/\bCrR (?=\d)/g,"CrRLJ ");'
                 b'foo("Under CrR 6.3 the panel has been drawn. CrR 6.4(b) applies.",z.file.court);'

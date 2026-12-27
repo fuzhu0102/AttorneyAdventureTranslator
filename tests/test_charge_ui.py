@@ -98,4 +98,33 @@ console.log(JSON.stringify({key1,key2,value,normalized:normalizeCharges(value)})
         self.assertEqual(result['value'],'Theft')
         self.assertEqual(result['normalized'],'Theft')
 
+    def test_traditional_and_non_chinese_locale_labels(self):
+        catalog=[dict(id='theft',name='Theft',translation='盗窃',aliases=[],aliasOf='')]
+        def render(locale, value, police):
+            script=charge_ui.javascript(catalog,locale).replace('export function ','function ')
+            script+=r"""
+const h=(type,props)=>({type,props});const originalRuntime={jsx:h,jsxs:h};
+console.log(JSON.stringify(chargeField(originalRuntime,{value:VALUE,onChange:()=>{}},POLICE)));
+""".replace('VALUE',json.dumps(value)).replace('POLICE',json.dumps(police))
+            return subprocess.run(['node','-e',script],capture_output=True,text=True,encoding='utf-8',check=True).stdout
+        unknown=render('zh-TW','Theft, unknown',['Theft'])
+        self.assertIn('警方建議：',unknown)
+        self.assertIn('恢復建議',unknown)
+        self.assertIn('已識別：',unknown)
+        self.assertIn('未識別罪名，提交後可能被判為證據不支持：',unknown)
+        self.assertIn('選擇罪名',unknown)
+        self.assertIn('搜尋中文、英文或別名',unknown)
+        self.assertNotIn('警方建议',unknown)
+        self.assertNotIn('未识别罪名',unknown)
+        for locale in ('ja','fr-FR'):
+            output=render(locale,'Theft, unknown',['Theft'])
+            self.assertIn('Police suggestions: ',output)
+            self.assertIn('Restore suggestions',output)
+            self.assertIn('Recognized: ',output)
+            self.assertIn('Unrecognized charge; evidence may not support it: ',output)
+            self.assertIn('Choose charges',output)
+            self.assertIn('Search charges',output)
+            for chinese in ('警方建議：','警方建议：','選擇罪名','选择罪名','未識別罪名','未识别罪名'):
+                self.assertNotIn(chinese,output)
+
 if __name__ == '__main__': unittest.main()

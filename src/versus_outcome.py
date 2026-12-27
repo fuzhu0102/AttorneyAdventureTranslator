@@ -40,6 +40,8 @@ function versusOutcome(value) {
     if (!rule || charges === undefined) return value;
     translated.push(rule.replace('{0}',()=>charges));
   }
-  return translated.join('；')+'。';
+  const locale=typeof localization!=='undefined' ? localization.targetLocale : '';
+  const zh=/^zh(?:-|$)/i.test(locale || '');
+  return translated.join(zh ? '；' : '; ') + (zh ? '。' : '.');
 }
 '''

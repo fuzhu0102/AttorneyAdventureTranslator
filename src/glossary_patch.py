@@ -1,8 +1,18 @@
 """Preserve glossary interaction while translating known parent sentences."""
 import json
 import re
+from functools import lru_cache
 from tree_sitter import Language, Parser
 import tree_sitter_javascript
+
+
+@lru_cache(maxsize=1)
+def _language():
+    return Language(tree_sitter_javascript.language())
+
+
+def _parser():
+    return Parser(_language())
 
 FALLBACK = [
     {'parent':'Standard practice. The affidavit is the record; if it holds, the court makes the finding and moves on to release.', 'pieces':['Standard practice. The ','affidavit',' is the record; if it holds, the court makes the finding and moves on to release.'], 'translated':['标准做法。','宣誓书','是案卷依据；如果内容成立，法庭将作出认定并继续处理释放事宜。']},
@@ -21,11 +31,13 @@ const glossaryFragments = __DATA__;
 export function localizeGlossaryPart(parent, part, parts, terms) {
   try {
     if (typeof parent !== 'string' || !Array.isArray(parts) || parts.length !== 3 || !Array.isArray(terms)) return part;
+    const translated = searchLocalize(parent);
+    if (typeof translated === 'string' && translated !== parent && parts.join('') === translated) return part;
     const index = parts.indexOf(part);
     if (index < 0 || parts.lastIndexOf(part) !== index) return part;
     const term = terms.find(item => typeof item.term === 'string' && item.term.toLowerCase() === String(parts[1]).toLowerCase());
     if (!term) return part;
-    const translated = searchLocalize(parent), translatedTerm = searchLocalize(term.term);
+    const translatedTerm = searchLocalize(term.term);
     if (translated !== parent && translatedTerm !== term.term && translatedTerm && translated.indexOf(translatedTerm) >= 0 && translated.indexOf(translatedTerm) === translated.lastIndexOf(translatedTerm)) {
       const at = translated.indexOf(translatedTerm);
       return [translated.slice(0,at), translatedTerm, translated.slice(at+translatedTerm.length)][index];
@@ -40,7 +52,7 @@ export function localizeGlossaryPart(parent, part, parts, terms) {
 def patch(data, name, facade_name):
     original = data
     if not re.fullmatch(r'index-[\w-]+\.js',name.rsplit('/',1)[-1]): return data
-    parser=Parser(Language(tree_sitter_javascript.language()))
+    parser=_parser()
     root=parser.parse(data).root_node
     if root.has_error:return data
     stack=[root];found=[]

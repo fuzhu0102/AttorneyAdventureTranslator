@@ -243,7 +243,7 @@ def _weight_range(item, value, data):
     return 'Persuasion weight range for the argument; not body weight.', None
 
 
-def _operating_label(item, pair, fields, data, walk, literal):
+def _operating_label(item, pair, fields, data, walk, literal, cache=None):
     if item.source != 'Operating' or _static(fields.get('children'),data,literal) != 'Operating': return None
     args=pair.parent.parent if pair.parent is not None else None
     call=args.parent if args is not None else None
@@ -263,8 +263,13 @@ def _operating_label(item, pair, fields, data, walk, literal):
     ident=match.group(1);scope=pair
     while scope is not None and scope.type not in {'arrow_function','function_declaration','function_expression'}:scope=scope.parent
     if scope is None:return None
+    if cache is not None and scope.id in cache:
+        scope_nodes=cache[scope.id]
+    else:
+        scope_nodes=list(walk(scope))
+        if cache is not None:cache[scope.id]=scope_nodes
     declarations=[];writes=[]
-    for node in walk(scope):
+    for node in scope_nodes:
         if node.type=='variable_declarator':
             key=node.child_by_field_name('name')
             if key is not None and key.type=='identifier' and data[key.start_byte:key.end_byte]==ident:declarations.append(node)
@@ -389,6 +394,7 @@ def _collect_visible_outcomes(screen, path, root, data, walk, name, literal, evi
     if screen != 'Main game' or not re.fullmatch(r'index-[\w-]+\.js', path.rsplit('/', 1)[-1]):
         return
     nodes = list(walk(root))
+    scope_cache = {}
     for declaration in nodes:
         if declaration.type != 'variable_declarator': continue
         ident = declaration.child_by_field_name('name')
@@ -399,7 +405,11 @@ def _collect_visible_outcomes(screen, path, root, data, walk, name, literal, evi
         while scope is not None and scope.type not in {'arrow_function', 'function_declaration', 'function_expression'}: scope = scope.parent
         if scope is None: continue
         variable = name(ident, data)
-        local = list(walk(scope))
+        if scope.id in scope_cache:
+            local = scope_cache[scope.id]
+        else:
+            local = list(walk(scope))
+            scope_cache[scope.id] = local
         if any(n.type in {'assignment_expression','augmented_assignment_expression','update_expression'} and name(n.child_by_field_name('left') or n.child_by_field_name('argument'),data) == variable for n in local): continue
         rendered = False
         for pair in local:
@@ -437,7 +447,7 @@ def _collect_visible_outcomes(screen, path, root, data, walk, name, literal, evi
 
 
 
-def _dynamic_witness_questions(pair, fields, data, walk, name, literal):
+def _dynamic_witness_questions(pair, fields, data, walk, name, literal, cache=None):
     """Follow a local immutable record only to its own visible question strings."""
     if not {'id','label','question','answer','type','intent','damage'} <= fields.keys(): return None
     question=fields['question']
@@ -452,9 +462,14 @@ def _dynamic_witness_questions(pair, fields, data, walk, name, literal):
     if output is None or output.type!='identifier':return None
     scope=_event_scope(pair)
     if scope is None or scope.end_byte-scope.start_byte>30000:return None
+    if cache is not None and scope.id in cache:
+        scope_nodes=cache[scope.id]
+    else:
+        scope_nodes=list(walk(scope))
+        if cache is not None:cache[scope.id]=scope_nodes
     ident=name(receiver,data);outname=name(output,data);property_name=name(prop,data)
     declarations=[];writes=set();returned=[]
-    for node in walk(scope):
+    for node in scope_nodes:
         if _event_scope(node)!=scope:continue
         if node.type=='variable_declarator':
             key=node.child_by_field_name('name')
@@ -527,48 +542,65 @@ def _collect_player_roles(screen, path, root, data, walk, name, literal, evidenc
         ident=item.child_by_field_name('name');val=item.child_by_field_name('value')
         if ident is not None and ident.type=='identifier' and val is not None:
             declarations.setdefault(name(ident,data),[]).append((item,val))
+    shadow_cache={}
+    selector_cache={}
+    def shadow_names(scope):
+        if scope.id in shadow_cache:
+            return shadow_cache[scope.id]
+        params=scope.child_by_field_name('parameters') or scope.child_by_field_name('parameter')
+        param_names={name(n,data) for n in walk(params) if n.type=='identifier'} if params is not None else set()
+        declared=set()
+        for node in walk(scope):
+            if node.type in {'variable_declarator','function_declaration'} and _owner_for_role(node)==scope:
+                ident=node.child_by_field_name('name')
+                if ident is not None and ident.type=='identifier':
+                    declared.add(name(ident,data))
+        shadow_cache[scope.id]=(param_names,declared)
+        return param_names,declared
     def shadowed(ref):
         symbol=name(ref,data); scope=_owner_for_role(ref)
         while scope is not None:
-            params=scope.child_by_field_name('parameters') or scope.child_by_field_name('parameter')
-            if params is not None and any(n.type=='identifier' and name(n,data)==symbol for n in walk(params)):return True
-            for node in walk(scope):
-                if node.type in {'variable_declarator','function_declaration'} and _owner_for_role(node)==scope:
-                    ident=node.child_by_field_name('name')
-                    if ident is not None and ident.type=='identifier' and name(ident,data)==symbol:return True
+            param_names,declared=shadow_names(scope)
+            if symbol in param_names or symbol in declared:return True
             scope=_owner_for_role(scope.parent)
         return False
     def selector(call):
         if call is None or call.type!='call_expression':return None
+        if call.id in selector_cache:return selector_cache[call.id]
         fn=call.child_by_field_name('function');args=call.child_by_field_name('arguments')
-        if fn is None or fn.type!='identifier' or args is None or len(args.named_children)!=1:return None
+        if fn is None or fn.type!='identifier' or args is None or len(args.named_children)!=1:
+            selector_cache[call.id]=None
+            return None
         symbol=name(fn,data)
-        if shadowed(fn):return None
+        if shadowed(fn):
+            selector_cache[call.id]=None
+            return None
+        result=None
         if symbol in imported:
             inner=args.named_children[0]
-            if screen=='TrialView' and inner.type=='identifier':return imported[symbol]
-            if screen=='TutorialManager' and inner.type=='call_expression':
+            if screen=='TrialView' and inner.type=='identifier':result=imported[symbol]
+            elif screen=='TutorialManager' and inner.type=='call_expression':
                 inner_fn=inner.child_by_field_name('function')
                 options=declarations.get(name(inner_fn,data),[]) if inner_fn is not None else []
                 if len(options)==1:
                     raw=data[options[0][1].start_byte:options[0][1].end_byte]
-                    if b'.practice?.cases' in raw and b'.practice?.selectedCaseId' in raw:return imported[symbol]
-            return None
-        if screen!='TutorialManager':return None
-        options=declarations.get(symbol,[])
-        if len(options)!=1:return None
-        value=options[0][1]; raw=data[value.start_byte:value.end_byte]
-        if value.type!='arrow_function' or b'.practice?.cases' not in raw or b'.practice?.selectedCaseId' not in raw:return None
-        body=value.child_by_field_name('body')
-        returns=[n for n in walk(body) if n.type=='return_statement' and _owner_for_role(n)==value] if body is not None else []
-        if len(returns)!=1 or len(returns[0].named_children)!=1:return None
-        result=returns[0].named_children[0]
-        if result.type!='call_expression':return None
-        result_fn=result.child_by_field_name('function');result_args=result.child_by_field_name('arguments')
-        if result_fn is None or result_fn.type!='identifier' or result_args is None or len(result_args.named_children)!=1:return None
-        role_name=name(result_fn,data)
-        if role_name not in imported or shadowed(result_fn):return None
-        return imported[role_name]
+                    if b'.practice?.cases' in raw and b'.practice?.selectedCaseId' in raw:result=imported[symbol]
+        elif screen=='TutorialManager':
+            options=declarations.get(symbol,[])
+            if len(options)==1:
+                value=options[0][1]; raw=data[value.start_byte:value.end_byte]
+                if value.type=='arrow_function' and b'.practice?.cases' in raw and b'.practice?.selectedCaseId' in raw:
+                    body=value.child_by_field_name('body')
+                    returns=[n for n in walk(body) if n.type=='return_statement' and _owner_for_role(n)==value] if body is not None else []
+                    if len(returns)==1 and len(returns[0].named_children)==1:
+                        returned=returns[0].named_children[0]
+                        if returned.type=='call_expression':
+                            result_fn=returned.child_by_field_name('function');result_args=returned.child_by_field_name('arguments')
+                            if result_fn is not None and result_fn.type=='identifier' and result_args is not None and len(result_args.named_children)==1:
+                                role_name=name(result_fn,data)
+                                if role_name in imported and not shadowed(result_fn):result=imported[role_name]
+        selector_cache[call.id]=result
+        return result
     def condition(test):
         if test is None or test.type!='binary_expression' or name(test.child_by_field_name('operator'),data)!='===':return None
         left=test.child_by_field_name('left');right=test.child_by_field_name('right')
@@ -601,6 +633,7 @@ def _collect_player_roles(screen, path, root, data, walk, name, literal, evidenc
             add(branch.child_by_field_name('consequence'),expected,proof)
             add(branch.child_by_field_name('alternative'),other,proof)
     else:
+        scope_walk_cache = {}
         for decl in nodes:
             if decl.type!='variable_declarator':continue
             ident=decl.child_by_field_name('name');value=decl.child_by_field_name('value')
@@ -609,14 +642,19 @@ def _collect_player_roles(screen, path, root, data, walk, name, literal, evidenc
             if test is None or test.type!='identifier':continue
             scope=_owner_for_role(decl)
             if scope is None:continue
-            decisions=[n for n in walk(scope) if n.type=='variable_declarator' and name(n.child_by_field_name('name'),data)==name(test,data)]
+            if scope.id in scope_walk_cache:
+                scope_nodes=scope_walk_cache[scope.id]
+            else:
+                scope_nodes=list(walk(scope))
+                scope_walk_cache[scope.id]=scope_nodes
+            decisions=[n for n in scope_nodes if n.type=='variable_declarator' and name(n.child_by_field_name('name'),data)==name(test,data)]
             if len(decisions)!=1:continue
-            if any(n.type in {'assignment_expression','augmented_assignment_expression','update_expression'} and name(n.child_by_field_name('left') or n.child_by_field_name('argument'),data) in {name(test,data),name(ident,data)} for n in walk(scope)):continue
+            if any(n.type in {'assignment_expression','augmented_assignment_expression','update_expression'} and name(n.child_by_field_name('left') or n.child_by_field_name('argument'),data) in {name(test,data),name(ident,data)} for n in scope_nodes):continue
             check=condition(decisions[0].child_by_field_name('value'))
             if not check:continue
             # The branch feeds the visible result of the continue-motion choice.
             target=name(ident,data); matched=False
-            for obj in walk(scope):
+            for obj in scope_nodes:
                 if obj.type!='object':continue
                 fields=_fields(obj,data,name); ident_text=_static(fields.get('id'),data,literal)
                 result=fields.get('result'); text=fields.get('text')
@@ -638,6 +676,7 @@ def _owner_for_role(node):
 def collect(screen, path, root, data, groups, walk, name, literal, evidence):
     """Accumulate verified site descriptions, including unverified occurrences."""
     sites = evidence.setdefault(_KEY, {})
+    scope_walk_cache = {}
     _collect_event_roles(root, data, walk, name, literal, evidence)
     _collect_player_roles(screen, path, root, data, walk, name, literal, evidence)
     _collect_visible_outcomes(screen, path, root, data, walk, name, literal, evidence)
@@ -679,7 +718,7 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
                     and fields['options'].type == 'array' and len(fields['options'].named_children) >= 2):
                 description = ('Courtroom decision prompt. Ask which action to take among multiple available actions; do not imply a yes-or-no choice or infer the correct answer.', None)
             if description is None and field == 'label':
-                description = _dynamic_witness_questions(pair, fields, data, walk, name, literal)
+                description = _dynamic_witness_questions(pair, fields, data, walk, name, literal, scope_walk_cache)
             if description is None:
                 description = _describe(field, fields, data, literal)
             # A reasoning prompt nested in a deposition is grounded only in its
@@ -718,7 +757,7 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
             if description is None:
                 description = _jsx_finance(pair, field, fields, data, name, literal, walk)
             if description is None and field == 'children':
-                description = _weight_range(item, value, data) or _operating_label(item, pair, fields, data, walk, literal)
+                description = _weight_range(item, value, data) or _operating_label(item, pair, fields, data, walk, literal, scope_walk_cache)
             if description is None and field == 'children':
                 if '/dt/children' in item.key:
                     description = ('Label for a displayed value.', None)

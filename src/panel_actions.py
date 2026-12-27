@@ -29,6 +29,33 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
                   for item in values.values()]
     candidates.sort(key=lambda item: item.position[1])
     positions = [item.position[1] for item in candidates]
+    jsx_cache = {}
+    button_cache = {}
+    icon_cache = {}
+    paragraph_cache = {}
+
+    def parsed_jsx(node):
+        key = node.id
+        if key in jsx_cache:
+            return jsx_cache[key]
+        value = _jsx(node, data, name)
+        jsx_cache[key] = value
+        return value
+
+    def subtree_buttons(node):
+        key = node.id
+        if key in button_cache:
+            return button_cache[key]
+        present = []
+        for child in walk(node):
+            button = parsed_jsx(child)
+            if button and 'onClick' in button[1] and 'children' in button[1] and (button[0] == 'button' or any(key in button[1] for key in ('disabled', 'title', 'aria-label', 'data-testid', 'variant'))):
+                present.append((child, button[1]))
+                if len(present) > 1:
+                    break
+        button_cache[key] = present
+        return present
+
     for item in candidates:
         identity = (item.source, item.expanded)
         pos = item.position[1]
@@ -37,15 +64,9 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
         while node is not None:
             if node.end_byte - node.start_byte > 2500:
                 break
-            parsed = _jsx(node, data, name)
+            parsed = parsed_jsx(node)
             if parsed:
-                present = []
-                for child in walk(node):
-                    button = _jsx(child, data, name)
-                    if button and 'onClick' in button[1] and 'children' in button[1] and (button[0] == 'button' or any(key in button[1] for key in ('disabled', 'title', 'aria-label', 'data-testid', 'variant'))):
-                        present.append((child, button[1]))
-                        if len(present) > 1:
-                            break
+                present = subtree_buttons(node)
                 if len(present) == 1:
                     button, fields = present[0]
                     start = bisect_left(positions, button.start_byte)
@@ -61,8 +82,9 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
                         parts = children.named_children
                         if len(parts) == 3:
                             icon = parts[0]
-                            icon_jsx = [_jsx(n, data, name) for n in walk(icon)]
-                            icon_jsx = [x for x in icon_jsx if x]
+                            if icon.id not in icon_cache:
+                                icon_cache[icon.id] = [x for x in (parsed_jsx(n) for n in walk(icon)) if x]
+                            icon_jsx = icon_cache[icon.id]
                             # A portrait is identifiable by its explicit thumbnail and speaker properties.
                             if (not any({'speakerId', 'thumbnail'} <= x[1].keys() for x in icon_jsx)
                                     or any(any(k.startswith('on') for k in x[1]) for x in icon_jsx)
@@ -74,7 +96,14 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
                                 or not (parts[0].start_byte <= pos < parts[0].end_byte)):
                             node = node.parent
                             continue
-                        paragraphs = [n for n in walk(parts[0]) if _jsx(n, data, name) and _jsx(n, data, name)[0] in ('p', 'label')]
+                        if parts[0].id not in paragraph_cache:
+                            paragraphs = []
+                            for candidate in walk(parts[0]):
+                                candidate_jsx = parsed_jsx(candidate)
+                                if candidate_jsx and candidate_jsx[0] in ('p', 'label'):
+                                    paragraphs.append(candidate)
+                            paragraph_cache[parts[0].id] = paragraphs
+                        paragraphs = paragraph_cache[parts[0].id]
                         if not paragraphs or not paragraphs[-1].start_byte <= pos < paragraphs[-1].end_byte:
                             node = node.parent
                             continue

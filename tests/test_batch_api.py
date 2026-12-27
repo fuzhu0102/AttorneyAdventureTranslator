@@ -1,8 +1,12 @@
 import json
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
+import batch_api
+import engine
 from batch_api import BatchAPI
 from engine import TranslationError
 
@@ -81,6 +85,124 @@ class BatchAPITests(unittest.TestCase):
         with self.assertRaises(TranslationError):
             BatchAPI({"provider":"Custom", "api_key":"fake-secret", "base_url":"http://example.test/v1"})
         self.assertFalse(Handler.calls)
+
+    def test_response_size_error_is_not_replaced_by_generic_error(self):
+        class Oversized:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def read1(self, size):
+                raise TranslationError("批处理文件或服务响应过大。")
+
+        class Opener:
+            def open(self, request, timeout):
+                return Oversized()
+
+        with patch.object(batch_api, "build_opener", return_value=Opener()):
+            with self.assertRaises(TranslationError) as raised:
+                self.api.download("file-out")
+        self.assertEqual(str(raised.exception), "批处理文件或服务响应过大。")
+
+    def test_cancel_interrupts_request_and_closes_response(self):
+        class SlowResponse:
+            def __init__(self):
+                self.started = threading.Event()
+                self.closed = threading.Event()
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                self.close()
+                return False
+            def read1(self, size):
+                self.started.set()
+                self.closed.wait(2)
+                return b""
+            def close(self):
+                self.closed.set()
+
+        class Opener:
+            def __init__(self, response):
+                self.response = response
+            def open(self, request, timeout):
+                return self.response
+
+        response = SlowResponse()
+        cancel = threading.Event()
+
+        def trigger():
+            self.assertTrue(response.started.wait(1))
+            cancel.set()
+
+        thread = threading.Thread(target=trigger, daemon=True)
+        thread.start()
+        start = time.monotonic()
+        with patch.object(batch_api, "build_opener", return_value=Opener(response)):
+            with self.assertRaises(engine.CancelledError):
+                self.api.retrieve("batch-test", cancel=cancel)
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertTrue(response.closed.wait(1))
+        thread.join()
+
+    def test_cancel_unblocks_real_slow_response_without_waiting_for_timeout(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1000000")
+                self.end_headers()
+                self.wfile.write(b"partial")
+                self.wfile.flush()
+                started.set()
+                release.wait(5)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api = BatchAPI({
+                "provider": "Custom", "api_key": "fake-secret",
+                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                "timeout": 4,
+            })
+            cancel = threading.Event()
+
+            def trigger():
+                if started.wait(2):
+                    time.sleep(0.1)
+                    cancel.set()
+
+            trigger_thread = threading.Thread(target=trigger, daemon=True)
+            trigger_thread.start()
+            start = time.monotonic()
+            with self.assertRaises(engine.CancelledError):
+                api.download("file-out", cancel=cancel)
+            self.assertLess(time.monotonic() - start, 1.0)
+            trigger_thread.join()
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_cancel_before_request_skips_network(self):
+        cancel = threading.Event()
+        cancel.set()
+        with patch.object(batch_api, "build_opener") as opener:
+            for call in (
+                lambda: self.api.upload(b'{"id":"one"}\n', cancel=cancel),
+                lambda: self.api.create("file-test", cancel=cancel),
+                lambda: self.api.retrieve("batch-test", cancel=cancel),
+                lambda: self.api.download("file-out", cancel=cancel),
+            ):
+                with self.subTest(call=call), self.assertRaises(engine.CancelledError):
+                    call()
+            opener.assert_not_called()
 
 
 if __name__ == "__main__":

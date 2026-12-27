@@ -170,6 +170,8 @@ def audit_chunk(path, data, known, *, details=False):
             indexes, kind = [0], 'direct dayAdvanceLog.push'
         elif function.type == 'identifier':
             indexes = [index for ident, index in helpers if ident == game._name(function, data)]
+            if not indexes:
+                continue
             target = resolve(function)
             verified = target is not None and any(
                 c.type == 'call_expression' and c.child_by_field_name('function') is not None

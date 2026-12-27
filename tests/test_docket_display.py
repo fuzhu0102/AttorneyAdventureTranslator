@@ -15,6 +15,9 @@ class DocketTests(unittest.TestCase):
   self.assertEqual(docket_display.patch(duplicate,name),duplicate)
   malformed=data.replace(b'"Bail Review"]',b'"Bail Review",]')
   self.assertEqual(docket_display.patch(malformed,name),malformed)
+ def test_domain_accepts_dollar_prefixed_identifier(self):
+  data=b'''const $j=["Status Conference","Arraignment"];x.push({title:$j[Math.floor(a()*$j.length)]+` - STATE v. ${f()}`});const a={children:n?`${s.supervisorId} - ${s.title}`:s.title};const b={children:n?s.approvalTicketId:s.description};''';name='MasterDocumentViewer-Hp-_BK_w.js'
+  self.assertEqual(docket_display.labels(data,name),('Status Conference','Arraignment'))
  @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
  def test_facade_and_no_global_leak(self):
   labels=('Status Conference','Arraignment','Motion to Suppress','Trial Readiness','Sentencing','Change of Plea','Bail Review')

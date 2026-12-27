@@ -21,6 +21,8 @@ class IndirectEventTests(unittest.TestCase):
   i.dispatch(send({lines:D.map(E=>`Ignored ${E.description} ${other.amountUSD}`)}));'''
   values={x.source for x in collect(source)}
   self.assertEqual(values,{'Paid from checking: {0}, ${1}.','Expense: {0}, total ${1}.'})
+  renamed=source.replace('send','$send$')
+  self.assertEqual({x.source for x in collect(renamed)},{'Paid from checking: {0}, ${1}.','Expense: {0}, total ${1}.'})
  @unittest.skipUnless(shutil.which('node'),'Node required')
  def test_specific_event_template_beats_generic_for(self):
   specific=game._Candidate('Court date in {0} day for {1}','test','renderer/Main game/event message',('{0}','{1}'),2,1)

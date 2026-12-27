@@ -20,6 +20,19 @@ def rules(translated):
 
 RENDERER = r'''
 const hearingScheduleRules = new Map(localization.hearingScheduleRules || []);
+let hearingScheduleExactFolded;
+function hearingScheduleUnique(value) {
+  if (!hearingScheduleExactFolded) {
+    hearingScheduleExactFolded = new Map();
+    for (const [source, translated] of exact) {
+      const key = source.toLowerCase();
+      if (!hearingScheduleExactFolded.has(key)) hearingScheduleExactFolded.set(key, new Set());
+      hearingScheduleExactFolded.get(key).add(translated);
+    }
+  }
+  const choices = hearingScheduleExactFolded.get(value.toLowerCase());
+  return choices && choices.size === 1 ? [...choices][0] : undefined;
+}
 function hearingSchedule(value) {
   if (typeof value !== 'string') return undefined;
   const format = (key, args) => {
@@ -32,8 +45,7 @@ function hearingSchedule(value) {
     if (!/^(?:change of plea|arraignment|initial appearance|first appearance|pretrial conference|status conference|trial readiness|sentencing|trial|motion hearing|hearing)$/i.test(clean)) return undefined;
     const direct = exact.get(clean);
     if (direct !== undefined) return direct;
-    const choices = new Set([...exact].filter(([key]) => key.toLowerCase() === clean.toLowerCase()).map(([,translation]) => translation));
-    return choices.size === 1 ? [...choices][0] : undefined;
+    return hearingScheduleUnique(clean);
   };
   const clock24 = /^(?:[01]?\d|2[0-3]):[0-5]\d$/;
   const clock12 = /^(?:0?[1-9]|1[0-2]):[0-5]\d (?:AM|PM)$/;

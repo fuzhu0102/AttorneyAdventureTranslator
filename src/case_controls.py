@@ -58,11 +58,12 @@ def patch(data, name):
 
 
 RENDERER = r'''
+const caseControlRules = new Map(localization.caseControlRules || []);
 function caseControlRoom(value) {
   if (typeof value !== 'string') return value;
   const match=/^Courtroom ([1-9][0-9]{0,2}[A-Z]?)$/.exec(value) || /^First Appearance Courtroom ([1-9][0-9]{0,2})$/.exec(value);
   const key=value.startsWith('First Appearance Courtroom ') ? 'First Appearance Courtroom {0}' : 'Courtroom {0}';
-  const rule=new Map(localization.caseControlRules || []).get(key);
+  const rule=caseControlRules.get(key);
   return match && typeof rule==='string' && (rule.match(/\{0\}/g)||[]).length===1
     ? rule.replace('{0}',()=>match[1]) : value;
 }
@@ -85,9 +86,8 @@ function caseControlChildren(tag, props) {
     const translated=role && exact.get(role[1]);
     if (typeof translated==='string' && translated) return [original[0],` (${translated})`,original[2],original[3]];
   }
-  const rules=new Map(localization.caseControlRules || []);
   const format=(key, value)=>{
-    const rule=rules.get(key);
+    const rule=caseControlRules.get(key);
     return typeof rule==='string' && (rule.match(/\{0\}/g)||[]).length===1 ? rule.replace('{0}',()=>value) : undefined;
   };
   if (tag==='p' && props['data-testid']==='arraignment-set-for'

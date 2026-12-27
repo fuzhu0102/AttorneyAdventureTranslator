@@ -129,7 +129,10 @@ def analyze(records, entries, names=(), inline_sources=()):
         # Only reuse a known, already translated label; numbers/dates remain slots.
         deadline = re.fullmatch(r'(.+?) ([0-9]+)d \(([0-9]{4}-[0-9]{2}-[0-9]{2})\)', text) if kind == 'text' else None
         known_label = exact.get(deadline.group(1)) if deadline else None
-        if (not entry and known_label and (known_label.get('translation') or known_label.get('translated_known'))
+        known_text = known_label.get('translation') if known_label else None
+        known_translated = (isinstance(known_text, str) and bool(known_text.strip())
+                            and known_text.strip() != str(known_label.get('source', '')).strip())
+        if (not entry and known_label and (known_translated or known_label.get('translated_known'))
                 and len(deadline.group(1)) >= 8 and not _LEGAL.search(deadline.group(1))):
             source = deadline.group(1) + ' {0}d ({1})'
             key = (source, 'verified:number,date', '')
@@ -137,7 +140,13 @@ def analyze(records, entries, names=(), inline_sources=()):
             key = (text, 'suspect', '')
         elif entry:
             source = entry['source']
-            outkind = 'failed' if entry.get('translation') or kind == 'failed' else ('template' if _TOKEN.search(source) else kind)
+            translation = entry.get('translation')
+            has_translation = isinstance(translation, str) and bool(translation.strip())
+            equal_translation = has_translation and translation.strip() == str(source).strip()
+            if (has_translation and not equal_translation) or (kind == 'failed' and not equal_translation):
+                outkind = 'failed'
+            else:
+                outkind = 'template' if _TOKEN.search(source) else (kind if kind != 'failed' else 'text')
             key = (source, outkind, entry.get('id', ''))
         else:
             # Numeric generalization requires corroboration below; preserve wording.
@@ -145,8 +154,13 @@ def analyze(records, entries, names=(), inline_sources=()):
             if name_pattern:
                 spans += [(m.start(), m.end(), 'name') for m in name_pattern.finditer(text)]
             spans += [(m.start(), m.end(), 'name') for m in _PERSON.finditer(text) if m.group() not in _FORBIDDEN_NAMES]
-            spans.sort()
-            matches = [span for i, span in enumerate(spans) if i == 0 or span[0] >= spans[i-1][1]]
+            spans.sort(key=lambda span: (span[0], -span[1]))
+            matches = []
+            last_end = -1
+            for span in spans:
+                if span[0] >= last_end:
+                    matches.append(span)
+                    last_end = span[1]
             parts = []
             pos = 0
             for start, end, _ in matches:
@@ -182,8 +196,11 @@ def analyze(records, entries, names=(), inline_sources=()):
                       and all(len({m.group(i + 1) for m in matches}) >= 2
                               for i in range(len(parts) - 1)))
         if kind.startswith('numeric:') and not enough:
+            grouped = defaultdict(list)
+            for row in group:
+                grouped[row['text']].append(row)
             for text in unique:
-                rows = [row for row in group if row['text'] == text]
+                rows = grouped[text]
                 result.append({'source': text, 'kind': 'suspect', 'count': sum(row.get('count', 1) for row in rows),
                                'samples': [text], 'context': next((row.get('context', '') for row in rows if row.get('context')), ''),
                                'members': [text], 'entry_id': ''})

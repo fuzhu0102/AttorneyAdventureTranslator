@@ -8,31 +8,37 @@ def patches(main: bytes, preload: bytes, fingerprint: str, target: str) -> tuple
         raise ValueError('运行时记录参数无效。')
     filename = json.dumps(f'{fingerprint}-{target}.jsonl')
     bridge = r'''
-contextBridge.exposeInMainWorld('attorneyTranslationCapture', Object.freeze({
-  record: item => ipcRenderer.send('attorney-translation-observation-v1', item)
-}));
+try {
+  contextBridge.exposeInMainWorld('attorneyTranslationCapture', Object.freeze({
+    record: item => ipcRenderer.send('attorney-translation-observation-v1', item)
+  }));
+} catch (_) {}
 '''
     script = r'''
-;(() => {
+try {
+(() => {
  const crypto = require('crypto');
  const { pathToFileURL } = require('url');
  const expected = pathToFileURL(path.join(__dirname, 'release', 'build', 'index.html')).href;
  const directory = path.join(app.getPath('userData'), 'AttorneyAdventureTranslator');
  const filename = path.join(directory, __FILENAME__);
  const pending = new Map(), keys = new Set(), variableSamples = new Map();
- let stopped = false, requests = 0, accepted = 0, epoch = Date.now();
+ let stopped = false, requests = 0, accepted = 0, epoch = Date.now(), timer = null;
  const sensitive = /(?:https?:\/\/|www\.|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b(?:bearer|password|passwd|api[_ -]?key|secret|token)\b|(?:^|\s)[a-z]:[\\/]|\\\\|(?:^|\s)\/(?:[^\s/]+\/)+)/i;
  function valid(s) { return typeof s === 'string' && s.length >= 3 && s.length <= 8192 && /[A-Za-z]{2}/.test(s) && !sensitive.test(s) && !/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(s); }
+ function stopCapture() { stopped = true; pending.clear(); if (timer !== null) { clearInterval(timer); timer = null; } }
  function flush() {
    if (!pending.size || stopped) return;
    try { const lines = [...pending.values()].map(x => JSON.stringify({...x,id:crypto.randomUUID()})).join('\n') + '\n';
      fs.mkdirSync(directory, {recursive:true});
-     let size = 0; try { size = fs.statSync(filename).size; } catch (_) {}
-     if (size + Buffer.byteLength(lines) > 8 * 1024 * 1024) { stopped = true; pending.clear(); return; }
+     let size = 0;
+     try { const st = fs.lstatSync(filename); if (st.isSymbolicLink()) { stopCapture(); return; } size = st.size; } catch (_) {}
+     if (size + Buffer.byteLength(lines) > 8 * 1024 * 1024) { stopCapture(); return; }
      fs.appendFileSync(filename, lines, {encoding:'utf8',mode:0o600}); pending.clear(); }
-   catch (_) { stopped = true; pending.clear(); }
+   catch (_) { stopCapture(); }
  }
  ipcMain.on('attorney-translation-observation-v1', (event, input) => {
+   if (stopped) return;
    try {
      if (!win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== expected) return;
      const now = Date.now(); if (now - epoch >= 1000) { epoch = now; requests = 0; }
@@ -60,10 +66,11 @@ contextBridge.exposeInMainWorld('attorneyTranslationCapture', Object.freeze({
      if (pending.size >= 50) flush();
    } catch (_) { /* collection must never interrupt the game */ }
  });
- const timer = setInterval(flush, 5000); timer.unref();
+ timer = setInterval(flush, 5000); timer.unref();
  app.on('before-quit', flush);
  app.on('will-quit', flush);
 })();
+} catch (_) {}
 '''.replace('__FILENAME__', filename)
     return main + script.encode(), preload + bridge.encode()
 
@@ -190,7 +197,7 @@ function observe(value, translated, context) {
           const known = staticCombinedSource(part);
           if (known && !translatedSources.has(known)) report(known,'variable',source);
         }
-      } else if (hasTranslation) report(value, 'failed', source);
+      } else if (hasTranslation) report(source, 'failed', source);
       else report(source, 'text');
       return;
     }

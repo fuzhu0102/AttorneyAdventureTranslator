@@ -1,13 +1,17 @@
 import copy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import backend
 import engine
 import messages
 import prompt_profiles
+import prompt_legacy_v013
+import prompt_legacy_v015
 import prompt_legacy_v017
 
 
@@ -102,5 +106,22 @@ class PromptProfileTests(unittest.TestCase):
             backend._credentials({'profiles':{'api_key':'secret'}},False)
         with self.assertRaises(ValueError):
             backend._merge_protected({'profiles':{'protected_key':'secret'}},{})
+
+    def test_v013_and_v015_official_defaults_migrate_exactly(self):
+        for prompt, index in ((prompt_legacy_v013.DEFAULT_PROMPT, 0),
+                              (prompt_legacy_v013.DEFAULT_PROMPT_EN, 1)):
+            for zh, en in prompt_profiles._PRESET_SUFFIXES:
+                suffix = (zh, en)[index]
+                with self.subTest(prompt=prompt[:16], suffix=suffix):
+                    profile = prompt_profiles.normalize({'prompt': prompt + suffix})
+                    self.assertEqual(profile['prompt'], engine.DEFAULT_PROMPT + zh)
+                    custom = prompt + suffix + ' '
+                    self.assertEqual(prompt_profiles.normalize({'prompt': custom})['prompt'], custom)
+        for review in (prompt_legacy_v015.DEFAULT_REVIEW_PROMPT,
+                       prompt_legacy_v015.DEFAULT_REVIEW_PROMPT_EN):
+            self.assertEqual(prompt_profiles.normalize({'review_prompt': review})['review_prompt'],
+                             engine.DEFAULT_REVIEW_PROMPT)
+            self.assertEqual(prompt_profiles.normalize({'review_prompt': review + ' '})['review_prompt'],
+                             review + ' ')
 
 if __name__=='__main__':unittest.main()

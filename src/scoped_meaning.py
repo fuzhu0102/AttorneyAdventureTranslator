@@ -1,7 +1,71 @@
 """Separate verified professional and financial meanings from shared labels."""
 from dataclasses import replace
 from collections import defaultdict
+from functools import lru_cache
 import re
+
+from tree_sitter import Language, Parser
+import tree_sitter_javascript
+
+
+@lru_cache(maxsize=1)
+def _language():
+    return Language(tree_sitter_javascript.language())
+
+
+def _parser():
+    return Parser(_language())
+
+
+def _walk(node):
+    todo = [node]
+    while todo:
+        current = todo.pop()
+        yield current
+        todo.extend(reversed(current.named_children))
+
+
+def _raw(data, node):
+    return data[node.start_byte:node.end_byte]
+
+
+def _openness_sites(root, data):
+    sites = []
+    for node in _walk(root):
+        if node.type != 'pair':
+            continue
+        key = node.child_by_field_name('key')
+        value = node.child_by_field_name('value')
+        if key is None or value is None or _raw(data, key) != b'children':
+            continue
+        if value.type != 'call_expression':
+            continue
+        function = value.child_by_field_name('function')
+        args = value.child_by_field_name('arguments')
+        if function is None or function.type != 'identifier' or args is None or len(args.named_children) != 1:
+            continue
+        arg = args.named_children[0]
+        if arg.type != 'identifier':
+            continue
+        obj = node.parent
+        if obj is None or obj.type != 'object' or obj.named_children[-1].id != node.id:
+            continue
+        arguments = obj.parent
+        if arguments is None or arguments.type != 'arguments':
+            continue
+        call = arguments.parent
+        if call is None or call.type != 'call_expression':
+            continue
+        call_args = call.child_by_field_name('arguments')
+        if call_args is None or len(call_args.named_children) != 3:
+            continue
+        if call_args.named_children[1].id != obj.id:
+            continue
+        third = call_args.named_children[2]
+        if third.type != 'identifier' or _raw(data, third) != _raw(data, arg):
+            continue
+        sites.append((node, _raw(data, function), _raw(data, arg)))
+    return sites
 
 KEY = 'renderer/PracticeDashboard/license status'
 TRUST_KEY = 'renderer/PracticeDashboard/trust account'
@@ -108,10 +172,23 @@ _PROBATION = re.compile(rb'(\b[A-Za-z_$][\w$]*\.jsx\("span",\{)(children:"Probat
 def patch(data, name):
     path = name.replace('\\', '/')
     if '/TrialView-' in path and len(re.findall(rb'openness:"Open",authorityLean:', data)) == 1:
-        pattern = rb'(children:)(ht\(([\w$]+)\))(?=\},\3\))'
-        matches = list(re.finditer(pattern, data))
-        if len(matches) == 3:
-            data = re.sub(pattern, rb'"data-aat-juror-openness":\3==="openness",\1\2', data)
+        original = data
+        parser = _parser()
+        root = parser.parse(data).root_node
+        if not root.has_error:
+            sites = _openness_sites(root, data)
+            callees = {callee for _, callee, _ in sites}
+            if len(sites) == 3 and len(callees) == 1:
+                edits = [(pair.start_byte, pair.start_byte,
+                          b'"data-aat-juror-openness":' + arg + b'==="openness",')
+                         for pair, _, arg in sites]
+                result = data
+                for start, end, replacement in sorted(edits, reverse=True):
+                    result = result[:start] + replacement + result[end:]
+                if not parser.parse(result).root_node.has_error:
+                    data = result
+        else:
+            data = original
     if '/index-' in path and len(re.findall(rb'id:"reject",label:"Decline",description:"Send to voicemail"', data)) == 1:
         pattern = rb'(className:"text-xl font-bold text-slate-100 group-hover:text-white mb-1",)(children:([\w$]+)\.label)(?=\})'
         matches = list(re.finditer(pattern, data))

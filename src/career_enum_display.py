@@ -61,12 +61,19 @@ def patch(data, name):
 
 
 RENDERER = r'''
+let careerExactFolded;
 function careerUnique(value) {
-  const matches = new Set();
-  for (const [source, translated] of exact) {
-    if (source.toLowerCase() === value.toLowerCase()) matches.add(translated);
+  if (typeof value !== 'string') return undefined;
+  if (!careerExactFolded) {
+    careerExactFolded = new Map();
+    for (const [source, translated] of exact) {
+      const key = source.toLowerCase();
+      if (!careerExactFolded.has(key)) careerExactFolded.set(key, new Set());
+      careerExactFolded.get(key).add(translated);
+    }
   }
-  return matches.size === 1 ? [...matches][0] : undefined;
+  const matches = careerExactFolded.get(value.toLowerCase());
+  return matches?.size === 1 ? [...matches][0] : undefined;
 }
 const careerPrepExact = new Map(localization.prepWitnessRoles || []);
 const careerPrepFold = new Map();

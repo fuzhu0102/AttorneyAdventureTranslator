@@ -33,6 +33,8 @@ LEGACY_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")
 GAME = "Alien Attorney Adventure"
 GAME_NAMES = ("Attorney Adventure", GAME)
 _WRITABLE_FOLDER = "无法写入程序数据。请将程序放在您有写入权限的文件夹。"
+MAX_IMPORT_BYTES = 64 * 1024 * 1024
+MAX_SEGMENT_CHARS = 24000
 
 
 def memory_dir():
@@ -64,7 +66,6 @@ def detect_game():
         program_files = os.getenv(variable, default)
         if program_files:
             add_root(Path(program_files) / "Steam")
-    add_root("E:/steam")
     for root in roots:
         for game in GAME_NAMES:
             folder = root / "steamapps/common" / game
@@ -236,6 +237,17 @@ def _portable_write():
         raise OSError(_WRITABLE_FOLDER) from error
 
 
+class _WritableCopy:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, data):
+        try:
+            return self.stream.write(data)
+        except PermissionError as error:
+            raise OSError(_WRITABLE_FOLDER) from error
+
+
 @contextmanager
 def _migration_lock(directory):
     with _portable_write():
@@ -320,10 +332,20 @@ def _migrate_originals(old, new):
                 staged.mkdir()
             for source in archives:
                 destination = staged / source.relative_to(game_folder)
-                with source.open("rb") as original, _portable_write():
-                    destination.parent.mkdir(parents=True)
-                    with destination.open("wb") as copied:
-                        shutil.copyfileobj(original, copied, 1024 * 1024)
+                with source.open("rb") as original:
+                    try:
+                        destination.parent.mkdir(parents=True)
+                        copied = destination.open("wb")
+                        stream = copied.__enter__()
+                    except PermissionError as error:
+                        raise OSError(_WRITABLE_FOLDER) from error
+                    try:
+                        shutil.copyfileobj(original, _WritableCopy(stream), 1024 * 1024)
+                    finally:
+                        try:
+                            copied.__exit__(None, None, None)
+                        except PermissionError as error:
+                            raise OSError(_WRITABLE_FOLDER) from error
             with _portable_write():
                 if record_bytes is not None:
                     (staged / record.name).write_bytes(record_bytes)
@@ -414,6 +436,25 @@ def save_settings(settings):
         raise OSError(_WRITABLE_FOLDER) from error
 
 
+def save_ui_language(language):
+    """Persist only the UI language without touching unsaved drafts or keys."""
+    _prepare_data()
+    path = DATA / "config.json"
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        settings = {}
+    else:
+        if not isinstance(stored, dict):
+            raise ValueError("设置必须是字典。")
+        settings = stored
+    settings["ui_language"] = language
+    try:
+        _write_json(path, settings)
+    except PermissionError as error:
+        raise OSError(_WRITABLE_FOLDER) from error
+
+
 def _sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -479,7 +520,21 @@ def _review_batches(scanned, pending, config):
     tuning = dict(config, mode="context", batch_context=[], batch_size=1, context_depth=depth)
     if config.get("review_scope") == "segment":
         for group in game.review_groups(scanned, pending):
-            yield group, dict(tuning, batch_context=game.batch_context(scanned, group, depth) if depth else [])
+            parts = []
+            current = []
+            size = 0
+            for entry in group:
+                translation = entry.get("translation")
+                entry_size = len(entry["source"]) + (len(translation) if isinstance(translation, str) else 0)
+                if current and size + entry_size > MAX_SEGMENT_CHARS:
+                    parts.append(current)
+                    current, size = [], 0
+                current.append(entry)
+                size += entry_size
+            if current:
+                parts.append(current)
+            for part in parts:
+                yield part, dict(tuning, batch_context=game.batch_context(scanned, part, depth) if depth else [])
     else:
         yield from _translation_batches(scanned, pending, tuning, review=True)
 
@@ -527,10 +582,12 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
                 # Account for completed quota errors before dispatching another batch.
                 if any(task.done() for task in running):
                     break
+                if streak >= 3:
+                    break
                 if retries:
                     batch, batch_config, retries_left, number, retry_count = retries.popleft()
                 else:
-                    request = next(batches, None) if streak < 3 else None
+                    request = next(batches, None)
                     if request is None:
                         break
                     batch, batch_config = request
@@ -553,7 +610,8 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
                     saved = consume(accepted_rows, accepted, _with_row_context(batch_config, accepted))
                     done += saved
                     failed += len(accepted_rows) - saved
-                streak = 0
+                if saved > 0:
+                    streak = 0
                 if rejected and not cancel.is_set() and not quota_reached:
                     if retries_left:
                         rows = [entry for entry in batch if entry["id"] in rejected]
@@ -566,6 +624,8 @@ def _run_batches(batches, action, consume, config, cancel, progress, *, total, r
                     else:
                         failed += len(rejected)
                         error = next(iter(rejected.values()))[:250]
+                        if not accepted:
+                            streak += 1
                 category = 'none' if not rejected else run_log.classify(ValueError(next(iter(rejected.values()))))
                 run_log.write('batch_end', operation=operation, batch=number, count=len(batch), accepted=saved,
                               rejected=len(batch)-saved, retry=retry_count, duration_ms=int((time.monotonic()-started)*1000),
@@ -699,6 +759,10 @@ class Project:
         import runtime_store
         return runtime_store.add(self, ids)
 
+    def runtime_clear(self):
+        import runtime_store
+        return runtime_store.clear(self)
+
     @contextmanager
     def _database(self):
         try:
@@ -731,8 +795,27 @@ class Project:
         return batch_jobs.pending(self)
 
     def batch_forget(self):
+        ids = []
         with self._database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM batch_jobs WHERE lang=? AND version=?", self._review_key).fetchone()
+            if row and isinstance(row[0], str):
+                try:
+                    payload = json.loads(row[0])
+                except (ValueError, TypeError, RecursionError):
+                    payload = None
+                if isinstance(payload, dict):
+                    for items in payload.values():
+                        if not isinstance(items, list):
+                            continue
+                        for item in items:
+                            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                                ids.append(item["id"])
             db.execute("DELETE FROM batch_jobs WHERE lang=? AND version=?", self._review_key)
+            if ids:
+                db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
+                               ((*self._review_key, key) for key in dict.fromkeys(ids)))
+        self.unfinished_ids.difference_update(ids)
 
     def batch_translate(self, config, force, cancel, progress):
         import batch_jobs
@@ -799,7 +882,10 @@ class Project:
         _write_json(self._export_path(path), {"language":self.target, "entries":rows})
 
     def import_memory(self, path):
-        raw = Path(path).read_text(encoding="utf-8-sig")
+        with Path(path).open("rb") as stream:
+            data = stream.read(MAX_IMPORT_BYTES + 1)
+        if len(data) > MAX_IMPORT_BYTES:
+            raise ValueError("译文包格式不正确。")
         def unique_object(pairs):
             result = {}
             for key, value in pairs:
@@ -808,7 +894,11 @@ class Project:
                 result[key] = value
             return result
 
-        obj = json.loads(raw, object_pairs_hook=unique_object)
+        try:
+            raw = data.decode("utf-8-sig")
+            obj = json.loads(raw, object_pairs_hook=unique_object)
+        except (UnicodeDecodeError, RecursionError):
+            raise ValueError("译文包格式不正确。") from None
         if not isinstance(obj, dict):
             raise ValueError("译文包格式不正确。")
         if "format" in obj:
@@ -829,16 +919,31 @@ class Project:
                 text = row["translation"]
                 if not isinstance(text, str) or not text.strip() or "\0" in text:
                     raise ValueError("译文为空或格式不正确。")
+                try:
+                    text.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise ValueError("译文包格式不正确。") from None
                 entry = self.by_id.get(row["id"])
-                if entry:
+                if entry and not entry["locked"] and not entry["translation"]:
                     _check(entry, text)
-                    if not entry["locked"] and not entry["translation"]:
-                        updates.append((row["id"], text, False))
+                    updates.append((row["id"], text, False))
             return self._commit(updates, only_empty=True)
         if obj.get("language") != self.target:
             raise ValueError("译文库语言与当前选择不一致。")
+        entries = obj.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError("译文包格式不正确。")
         updates = []
-        for row in obj["entries"]:
+        for row in entries:
+            if (not isinstance(row, dict)
+                    or not isinstance(row.get("id"), str)
+                    or not isinstance(row.get("source"), str)
+                    or not isinstance(row.get("translation"), str)):
+                raise ValueError("译文包格式不正确。")
+            try:
+                row["translation"].encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("译文包格式不正确。") from None
             entry = self.by_id.get(row["id"])
             if entry and entry["source"] == row["source"] and not entry["locked"]:
                 updates.append((row["id"], row["translation"], bool(row.get("locked"))))

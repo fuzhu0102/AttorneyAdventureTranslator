@@ -11,8 +11,8 @@ def collect(screen, data, record, dest):
     keys = {b'authorityLean', b'punitiveness', b'empathyTarget', b'analyticalStyle',
             b'socialDesirability', b'leadership', b'bias'}
     join = re.search(rb'\.map\(([\w$]+)\)\.join\(" \xc2\xb7 "\)', data)
-    mapper = re.search(rb'\b' + re.escape(join.group(1)) + rb'=([\w$]+)=>\{.{0,300}?return ([\w$]+)\[\1\]\?\?\1\}', data) if join else None
-    mapping = re.search(rb'\b' + re.escape(mapper.group(2)) + rb'=\{([^{}]{1,1000})\}', data) if mapper else None
+    mapper = re.search(rb'(?<![\w$])' + re.escape(join.group(1)) + rb'(?![\w$])=([\w$]+)=>\{.{0,300}?return ([\w$]+)\[\1\]\?\?\1\}', data) if join else None
+    mapping = re.search(rb'(?<![\w$])' + re.escape(mapper.group(2)) + rb'(?![\w$])=\{([^{}]{1,1000})\}', data) if mapper else None
     if mapping:
         values = re.findall(rb'([A-Za-z]+):("[^"\\]*")', mapping.group(1))
         if len(values) == len(keys) and {key for key, _ in values} == keys:
@@ -23,7 +23,7 @@ def collect(screen, data, record, dest):
     rule = re.search(rb'([\w$]+)=\(([\w$]+),([\w$]+)\)=>!\2\|\|![\w$]+\(\3\)\?\2:\2\.replace\(.{0,250}?\.replace\(/\\bCrR \(\?=\\d\)/g,"CrRLJ "\)', data)
     if not rule:
         return
-    pattern = rb'\b' + re.escape(rule.group(1)) + rb'\(("(?:[^"\\]|\\.)*"),[\w$]+\.file\.court\)'
+    pattern = rb'(?<![\w$])' + re.escape(rule.group(1)) + rb'(?![\w$])\(("(?:[^"\\]|\\.)*"),[\w$]+\.file\.court\)'
     for found in re.finditer(pattern, data):
         try:
             source = json.loads(found.group(1).decode('utf-8'))

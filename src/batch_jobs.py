@@ -29,17 +29,21 @@ def run(project, config, force, cancel, progress):
     try:
         return _run(project, config, force, cancel, progress, details)
     except Exception as error:
-        details['status'] = 'error'
-        details['error'] = 'other'
-        try:
-            import run_log
-            details['error'] = run_log.classify(error)
-            if details['error'] == 'http':
-                status = re.search(r'\bHTTP\s+([1-5]\d\d)\b', str(error), re.I)
-                if status:
-                    details['http_status'] = int(status.group(1))
-        except Exception:
-            pass
+        if isinstance(error, engine.CancelledError):
+            details['status'] = 'cancelled'
+            details['error'] = 'none'
+        else:
+            details['status'] = 'error'
+            details['error'] = 'other'
+            try:
+                import run_log
+                details['error'] = run_log.classify(error)
+                if details['error'] == 'http':
+                    status = re.search(r'\bHTTP\s+([1-5]\d\d)\b', str(error), re.I)
+                    if status:
+                        details['http_status'] = int(status.group(1))
+            except Exception:
+                pass
         raise
     finally:
         _log('async_end', operation=operation, **details)
@@ -50,69 +54,73 @@ def _run(project, config, force, cancel, progress, details):
     if provider not in ('OpenAI', 'Custom') or config.get('mode', 'quick') not in ('quick', 'context'):
         raise ValueError('异步批处理仅支持 OpenAI 或自定义服务的普通和上下文翻译。')
     base, _, model, options = engine._llm_settings(provider, config)
-    with project._database() as db:
-        db.execute('BEGIN IMMEDIATE')
-        job = db.execute('SELECT address, provider, batch_id, payload FROM batch_jobs WHERE lang=? AND version=?', project._review_key).fetchone()
-        if job and config.get('batch_action') == 'submit':
-            raise ValueError('已有待查收的批处理，请先查收。')
-        if not job and config.get('batch_action') == 'check':
-            raise ValueError('当前没有待查收的批处理。')
-        if not job:
-            only = set(config.get('only_ids', project.by_id))
-            rows = [dict(x) for x in project.entries if x['id'] in only and not x['locked'] and (force or not x['translation'])]
-            if not rows:
-                return '没有需要翻译的条目。'
-            from backend import _charge_context, _translation_batches
-            groups = list(_translation_batches(project.scan, _charge_context(project, rows), config))
-            saved = {}
-            requests = []
-            for group, settings in groups:
-                cid = uuid.uuid4().hex
-                saved[cid] = [{'id': x['id'], 'source': x['source'], 'translation': x['translation']} for x in group]
-                body = {'model': model, 'stream': False, 'messages': [
-                    {'role': 'system', 'content': engine._SYSTEM_PROMPT},
-                    {'role': 'user', 'content': engine._llm_text(group, settings, project.target, config.get('mode', 'quick'))}]}
-                body.update(options)
-                requests.append({'custom_id': cid, 'method': 'POST', 'url': '/v1/chat/completions', 'body': body})
-            data = ('\n'.join(json.dumps(x, ensure_ascii=False) for x in requests) + '\n').encode('utf-8')
-            if len(data) > 190_000_000 or len(requests) > 50_000:
-                raise ValueError('批处理内容过多，请选择较少的条目后重试。')
-            payload = json.dumps(saved, ensure_ascii=False)
-            reservation = 'pending:' + uuid.uuid4().hex
-            db.execute('INSERT INTO batch_jobs VALUES (?,?,?,?,?,?)', (*project._review_key, base, provider, reservation, payload))
-        else:
-            rows = None
     api = BatchAPI(config)
-    if rows is not None:
-        if cancel.is_set():
-            details['status'] = 'cancelled'
-            with project._database() as db:
-                db.execute('DELETE FROM batch_jobs WHERE lang=? AND version=? AND batch_id=?', (*project._review_key, reservation))
-            return '已取消提交。'
-        progress(0, len(rows), '正在提交异步批处理…')
-        try:
-            file_id = api.upload(data)
-        except Exception:
-            with project._database() as db:
-                db.execute('DELETE FROM batch_jobs WHERE lang=? AND version=? AND batch_id=?', (*project._review_key, reservation))
-            raise
-        if cancel.is_set():
-            details['status'] = 'cancelled'
-            with project._database() as db:
-                db.execute('DELETE FROM batch_jobs WHERE lang=? AND version=? AND batch_id=?',
-                           (*project._review_key, reservation))
-            return '已取消提交。'
-        # A failed create may have succeeded remotely: retain the reservation to prevent duplicates.
-        batch_id = api.create(file_id)
+    with project._database() as db:
+        job = db.execute('SELECT address, provider, batch_id, payload FROM batch_jobs WHERE lang=? AND version=?', project._review_key).fetchone()
+    if job and config.get('batch_action') == 'submit':
+        raise ValueError('已有待查收的批处理，请先查收。')
+    if not job and config.get('batch_action') == 'check':
+        raise ValueError('当前没有待查收的批处理。')
+    if not job:
+        only = set(config.get('only_ids', project.by_id))
+        rows = [dict(x) for x in project.entries if x['id'] in only and not x['locked'] and (force or not x['translation'])]
+        if not rows:
+            return '没有需要翻译的条目。'
+        from backend import _charge_context, _translation_batches
+        groups = list(_translation_batches(project.scan, _charge_context(project, rows), config))
+        saved = {}
+        requests = []
+        for group, settings in groups:
+            cid = uuid.uuid4().hex
+            saved[cid] = [{'id': x['id'], 'source': x['source'], 'translation': x['translation']} for x in group]
+            body = {'model': model, 'stream': False, 'messages': [
+                {'role': 'system', 'content': engine._SYSTEM_PROMPT},
+                {'role': 'user', 'content': engine._llm_text(group, settings, project.target, config.get('mode', 'quick'))}]}
+            body.update(options)
+            requests.append({'custom_id': cid, 'method': 'POST', 'url': '/v1/chat/completions', 'body': body})
+        data = ('\n'.join(json.dumps(x, ensure_ascii=False) for x in requests) + '\n').encode('utf-8')
+        if len(data) > 190_000_000 or len(requests) > 50_000:
+            raise ValueError('批处理内容过多，请选择较少的条目后重试。')
+        payload = json.dumps(saved, ensure_ascii=False)
+        reservation = 'pending:' + uuid.uuid4().hex
         with project._database() as db:
-            updated = db.execute(
-                'UPDATE batch_jobs SET batch_id=? WHERE lang=? AND version=? AND batch_id=?',
-                (batch_id, *project._review_key, reservation)).rowcount
-            if updated:
-                db.executemany('INSERT OR IGNORE INTO pending VALUES (?,?,?)',
-                               ((*project._review_key, x['id']) for x in rows))
-        if not updated:
-            raise ValueError(f'本地任务关联已变化；服务端任务 ID 为 {batch_id}，请到服务端检查。')
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM batch_jobs WHERE lang=? AND version=?', project._review_key).fetchone():
+                raise ValueError('已有待查收的批处理，请先查收。')
+            db.execute('INSERT INTO batch_jobs VALUES (?,?,?,?,?,?)', (*project._review_key, base, provider, reservation, payload))
+    else:
+        rows = None
+    if rows is not None:
+        keep = False
+        try:
+            if cancel.is_set():
+                details['status'] = 'cancelled'
+                return '已取消提交。'
+            progress(0, len(rows), '正在提交异步批处理…')
+            if cancel.is_set():
+                details['status'] = 'cancelled'
+                return '已取消提交。'
+            file_id = api.upload(data, cancel=cancel)
+            if cancel.is_set():
+                details['status'] = 'cancelled'
+                return '已取消提交。'
+            keep = True
+            # A failed create may have succeeded remotely: retain the reservation to prevent duplicates.
+            batch_id = api.create(file_id, cancel=cancel)
+            with project._database() as db:
+                updated = db.execute(
+                    'UPDATE batch_jobs SET batch_id=? WHERE lang=? AND version=? AND batch_id=?',
+                    (batch_id, *project._review_key, reservation)).rowcount
+                if updated:
+                    db.executemany('INSERT OR IGNORE INTO pending VALUES (?,?,?)',
+                                   ((*project._review_key, x['id']) for x in rows))
+            if not updated:
+                raise ValueError(f'本地任务关联已变化；服务端任务 ID 为 {batch_id}，请到服务端检查。')
+        finally:
+            if not keep:
+                with project._database() as db:
+                    db.execute('DELETE FROM batch_jobs WHERE lang=? AND version=? AND batch_id=?',
+                               (*project._review_key, reservation))
         project.unfinished_ids.update(x['id'] for x in rows)
         details['count'] = len(rows)
         return '批处理已提交，请稍后再次点击查收。'
@@ -124,7 +132,7 @@ def _run(project, config, force, cancel, progress, details):
     if cancel.is_set():
         details['status'] = 'cancelled'
         return '已暂停查收。'
-    status = api.retrieve(batch_id)
+    status = api.retrieve(batch_id, cancel=cancel)
     state = status.get('status')
     if state not in ('completed', 'failed', 'expired', 'cancelled'):
         details['status'] = 'partial'
@@ -134,7 +142,7 @@ def _run(project, config, force, cancel, progress, details):
     results = {}
     duplicates = set()
     if output:
-        for line in api.download(output).splitlines():
+        for line in api.download(output, cancel=cancel).splitlines():
             try:
                 row = json.loads(line)
                 cid = row.get('custom_id')
@@ -144,7 +152,7 @@ def _run(project, config, force, cancel, progress, details):
                     duplicates.add(cid)
                 elif cid in saved:
                     results[cid] = row
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, RecursionError):
                 continue
     updates = []
     for cid, items in saved.items():

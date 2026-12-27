@@ -1,5 +1,6 @@
 import json, shutil, subprocess, unittest
 from types import SimpleNamespace
+import game
 import portal_display as p
 
 class PortalDisplayTests(unittest.TestCase):
@@ -16,6 +17,19 @@ class PortalDisplayTests(unittest.TestCase):
         self.assertEqual(p.patch(wrong_type,'MasterDocumentViewer-abc.js'),wrong_type)
         self.assertIsNone(p._sites(mismatch))
         self.assertIsNotNone(p._sites(renamed))
+
+    def test_collect_rekeys_categories_and_preserves_existing(self):
+        data = b'Official Court Record; text:s.content||""; children:o.status, children:r.type, s.author||"PRO SE"'
+        sentinel = object()
+        dest = {(p.STATUSES[0], p.STATUS_KEY): sentinel}
+        p.collect('MasterDocumentViewer', data, game._record, dest)
+        self.assertIs(dest[(p.STATUSES[0], p.STATUS_KEY)], sentinel)
+        for source in p.STATUSES[1:]:
+            self.assertEqual(dest[(source, p.STATUS_KEY)].key, p.STATUS_KEY)
+        for source in p.TYPES:
+            self.assertEqual(dest[(source, p.TYPE_KEY)].key, p.TYPE_KEY)
+        self.assertIn(('pretrial', p.STATUS_KEY), dest)
+        self.assertIn(('charging', p.TYPE_KEY), dest)
 
     def test_aliases_are_scoped_and_validate_slots(self):
         def e(source,key):return SimpleNamespace(source=source,key=key)

@@ -45,12 +45,14 @@ def collect(screen, data, record, dest):
         record(dest, source, 'MasterDocumentViewer • generated charging document', KEY, slots, 2, preserve_existing=True)
     for source in (STATE,) + AGENCIES:
         record(dest, source, 'MasterDocumentViewer • prosecuting authority or referring agency', AGENCY_KEY, (), 2, preserve_existing=True)
-    # record uses source as a temporary dictionary key, so isolate the categories.
+    # record uses source as a temporary dictionary key, so isolate the categories
+    # and keep any already-recorded entry for the same category.
     for key, entries in ((STATUS_KEY, STATUSES), (TYPE_KEY, TYPES)):
         for source in entries:
             temporary = {}
             record(temporary, source, 'MasterDocumentViewer • '+('case status' if key == STATUS_KEY else 'document type'), key, (), 2, preserve_existing=True)
-            dest.update(temporary)
+            for candidate in temporary.values():
+                dest.setdefault((source, candidate.key), candidate)
 
 def aliases(translated):
     allowed = {KEY:set((HEADER,COUNT,STATUTE,CLOSE,CLOSE_NO_STATUTE)+AUTHOR_TEMPLATES), AGENCY_KEY:set((STATE,)+AGENCIES), STATUS_KEY:set(STATUSES), TYPE_KEY:set(TYPES)}

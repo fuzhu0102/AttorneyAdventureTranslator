@@ -15,6 +15,18 @@ class CareerDisplayTests(unittest.TestCase):
         self.assertIn(b'e.jsx("input",{value:i.charges.join', result)
         self.assertEqual(career_display.patch(source, 'Unrelated-test.js'), source)
 
+    def test_index_severity_patch_with_renamed_helper(self):
+        import game
+        source = ('e.jsx("div",{className:"text-xs text-[var(--color-text-secondary)]",'
+                  'children:_v($item.charges,$item.severity)});'
+                  'e.jsx("div",{children:_v($item.charges,$item.severity)});').encode()
+        path = 'index-abcdefgh.js'
+        result = career_display.patch(source, path)
+        self.assertEqual(result.count(b'"data-aat-career-display":"severity",'), 1)
+        self.assertIn(b'children:_v($item.charges,$item.severity)', result)
+        game._parse(result, 'fixture')
+        self.assertEqual(career_display.patch(source + source, path), source + source)
+
     @unittest.skipUnless(shutil.which('node'), 'Node required')
     def test_caption_spacing_only_at_verified_site(self):
         script = r'''const exact=new Map(); const chargeCatalog=[];

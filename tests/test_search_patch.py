@@ -33,6 +33,29 @@ export function matches(e,t){if(!t)return true;const n=`${e.citation} ${e.title}
         self.assertEqual(search_patch.patch(code, 'CaseWorkspaceView-12345678.js', 'facade.js'), code)
         self.assertEqual(search_patch.patch(code, 'Other-12345678.js', 'facade.js'), code)
 
+    def test_renamed_compressed_identifiers_still_match(self):
+        self.run_node(
+            b'const marker="evidence-catalog-search";\nexport function filter($S,$a){return !$a||$S.title.toLowerCase().includes($a.toLowerCase())||$S.description.toLowerCase().includes($a.toLowerCase())}',
+            'CaseWorkspaceView-12345678.js',
+            '''const evidence={title:"Video recording",description:"Found at scene"};
+console.log(JSON.stringify([filter(evidence,"video"),filter(evidence,"录像"),filter(evidence,"missing"),evidence.title]));''',
+            [True, True, False, 'Video recording'])
+        self.run_node(
+            b'const marker="contacts-search";export function filter($g,$i){return $g.name.toLowerCase().includes($i)||$g.title.toLowerCase().includes($i)}',
+            'PracticeDashboard-12345678.js',
+            '''console.log(JSON.stringify([filter({name:"Alice",title:"Judge"},"法官"),filter({name:"Alice",title:"Judge"},"alice")]));''',
+            [True, True])
+        self.run_node(
+            b'const marker="Search legal terms...";\nexport function score($d,$o){const $u=$d.term.toLowerCase();return $u===$o?0:$u.startsWith($o)?1:$u.includes($o)?2:$d.definition.toLowerCase().includes($o)?3:4}',
+            'index-12345678.js',
+            '''console.log(JSON.stringify([score({term:"Video recording",definition:"Found at scene"},"录像"),score({term:"Video recording",definition:"Found at scene"},"现场"),score({term:"Video recording",definition:"Found at scene"},"video")]));''',
+            [0, 3, 1])
+        self.run_node(
+            b'const marker="Search rules, citations, cases";\nexport function matches($e,$t){if(!$t)return true;const $n=`${$e.citation} ${$e.title} ${$e.washington} ${$e.general??""} ${$e.inGame??""}`.toLowerCase();return $t.toLowerCase().split(/\\s+/).every(i=>$n.includes(i))}',
+            'index-12345678.js',
+            '''console.log(JSON.stringify([matches({citation:"ER 404",title:"Video recording",washington:"Found at scene"},"er 录像"),matches({citation:"ER 404",title:"Video recording",washington:"Found at scene"},"er video"),matches({citation:"ER 404",title:"Video recording",washington:"Found at scene"},"absent")]));''',
+            [True, True, False])
+
     def run_node(self, source, name, assertions, expected):
         transformed = search_patch.patch(source, name, 'facade.js')
         self.assertNotEqual(source, transformed)

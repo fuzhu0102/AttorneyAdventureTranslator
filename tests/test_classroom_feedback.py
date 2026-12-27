@@ -23,6 +23,11 @@ class ClassroomFeedbackTests(unittest.TestCase):
         self.assertEqual(len(output), 2)
         self.assertEqual(school.patch(SOURCE, 'Other.js', game._parse, 'facade.js'), SOURCE)
         self.assertEqual(school.patch(SOURCE.replace(b'counselor?', b'friend?'), 'LawSchoolDashboard-x.js', game._parse, 'facade.js'), SOURCE.replace(b'counselor?', b'friend?'))
+        def rejecting_parse(data, path):
+            if b'__aatSchoolText' in data:
+                raise ValueError('syntax error')
+            return game._parse(data, path)
+        self.assertEqual(school.patch(SOURCE, 'LawSchoolDashboard-x.js', rejecting_parse, 'facade.js'), SOURCE)
 
     @unittest.skipUnless(shutil.which('node'), 'Node required')
     def test_localizes_full_values_before_custom_component(self):

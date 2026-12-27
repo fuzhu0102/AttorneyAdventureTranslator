@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import backend
 
@@ -26,7 +27,7 @@ class SharedTranslationsTests(unittest.TestCase):
         return {'format': 'attorney-adventure-translations-v1', 'language': 'zh-CN', 'entries': entries}
 
     def run_import(self, obj):
-        self.path.write_text(json.dumps(obj, ensure_ascii=False), encoding='utf-8')
+        self.path.write_text(json.dumps(obj, ensure_ascii=True), encoding='utf-8')
         return self.project.import_memory(self.path)
 
     def test_fill_only_and_unknown(self):
@@ -73,8 +74,45 @@ class SharedTranslationsTests(unittest.TestCase):
         self.assertEqual(self.run_import({'language': 'zh-CN', 'entries': [
             {'id': self.b, 'source': 'Object', 'translation': '新译'}]}), 1)
         self.assertEqual(self.project.by_id[self.b]['translation'], '新译')
-        with self.assertRaises(KeyError):
+        with self.assertRaises(ValueError):
             self.run_import({'language': 'zh-CN', 'entries': [{'id': self.a, 'translation': '证物 {0}'}]})
+
+    def test_import_memory_enforces_size_limit_and_recursion_error(self):
+        valid = self.pack([{'id': self.a, 'translation': '证物 {0}'}])
+        with patch.object(backend, 'MAX_IMPORT_BYTES', 10):
+            with self.assertRaisesRegex(ValueError, '格式不正确'):
+                self.run_import(valid)
+        with patch.object(backend.json, 'loads', side_effect=RecursionError):
+            with self.assertRaisesRegex(ValueError, '格式不正确'):
+                self.run_import(valid)
+
+    def test_shared_pack_only_checks_written_rows_and_rejects_surrogates(self):
+        self.project.by_id[self.b]['source'] = 'Evidence {0}'
+        self.project.edit(self.b, '已有 {0}', False)
+        self.project.by_id[self.c]['source'] = 'Evidence {0}'
+        self.project.edit(self.c, '锁定 {0}', True)
+        rows = [{'id': self.a, 'translation': '证物 {0}'},
+                {'id': self.b, 'translation': '缺少占位符'},
+                {'id': self.c, 'translation': '缺少占位符'}]
+        self.assertEqual(self.run_import(self.pack(rows)), 1)
+        self.assertEqual(self.project.by_id[self.b]['translation'], '已有 {0}')
+        self.assertEqual(self.project.by_id[self.c]['translation'], '锁定 {0}')
+        with self.assertRaisesRegex(ValueError, '格式不正确'):
+            self.run_import(self.pack([{'id': self.a, 'translation': 'bad\ud800'}]))
+
+    def test_legacy_pack_validates_entry_shapes(self):
+        bad_objects = [
+            {'language': 'zh-CN'},
+            {'language': 'zh-CN', 'entries': {}},
+            {'language': 'zh-CN', 'entries': [[]]},
+            {'language': 'zh-CN', 'entries': [{'id': self.a, 'source': 'Evidence {0}', 'translation': 1}]},
+            {'language': 'zh-CN', 'entries': [{'id': self.a, 'source': 1, 'translation': '证物 {0}'}]},
+            {'language': 'zh-CN', 'entries': [{'id': 1, 'source': 'Evidence {0}', 'translation': '证物 {0}'}]},
+            {'language': 'zh-CN', 'entries': [{'id': self.a, 'source': 'Evidence {0}', 'translation': 'bad\ud800'}]},
+        ]
+        for obj in bad_objects:
+            with self.subTest(obj=obj), self.assertRaises(ValueError):
+                self.run_import(obj)
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ from pathlib import Path
 MAX_BYTES = 1024 * 1024
 MAX_CHARS = 20000
 MAX_ROWS = 5000
+_LINE_BREAKS = '\r\n\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029'
 
 class Entries(list):
     def __init__(self):
@@ -21,7 +22,7 @@ class GlossaryError(ValueError):
 
 def _pair(source, translation, line):
     source, translation = source.strip(), translation.strip()
-    if not source or not translation or '=' in source or any(c in source + translation for c in '\r\n\x00'):
+    if not source or not translation or '=' in source or any(c in source + translation for c in _LINE_BREAKS):
         raise GlossaryError('invalid_row', line)
     return source, translation
 
@@ -115,7 +116,7 @@ def _compiled_glossary(glossary):
     for line in glossary.splitlines():
         if not line.strip():
             continue
-        if line.count('=') != 1:
+        if '=' not in line:
             return None
         source, translation = (part.strip() for part in line.split('=', 1))
         if not source or not translation or any(c in source + translation for c in '\x00\r\n'):
