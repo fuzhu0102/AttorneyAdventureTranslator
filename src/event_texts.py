@@ -143,14 +143,14 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
         arrows.append((declaration, fn, names))
         mutated = set()
         declared_counts = {}
-        for part in walk(fn):
+        parts = list(walk(fn))
+        for part in parts:
             if part.type == 'variable_declarator':
                 declared = part.child_by_field_name('name')
                 if declared is not None and declared.type == 'identifier':
                     key = name(declared, data)
                     declared_counts[key] = declared_counts.get(key, 0) + 1
-        for part in walk(fn):
-            if part.type in ('assignment_expression', 'augmented_assignment_expression', 'update_expression'):
+            elif part.type in ('assignment_expression', 'augmented_assignment_expression', 'update_expression'):
                 target = part.child_by_field_name('left') or part.child_by_field_name('argument')
                 if target is not None and target.type == 'identifier':
                     mutated.add(name(target, data))
@@ -179,7 +179,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
             return None
 
         hits = []
-        for call in walk(fn):
+        for call in parts:
             if call.type != 'call_expression':
                 continue
             owner = call.parent
@@ -339,7 +339,7 @@ def collect(screen, root, data, walk, name, literal, decode, scope, record, dest
                 dispatch_fn = dispatch.child_by_field_name('function') if dispatch is not None and dispatch.type == 'call_expression' else None
                 alias = name(action_name,data) if action_name is not None and action_name.type == 'identifier' else ''
                 verified_sink = bool(alias and dispatch_fn is not None and dispatch_fn.type == 'member_expression' and name(dispatch_fn.child_by_field_name('property'),data) == 'dispatch' and
-                    re.search(rb'\breportMoneyMovements:'+re.escape(alias.encode())+rb'\b',data) and
+                    re.search(rb'(?<![\w$])reportMoneyMovements:'+re.escape(alias.encode())+rb'(?![\w$])',data) and
                     re.search(rb'reportMoneyMovements:\([^)]*\)=>\{[^{}]{0,500}\.payload\.lines\)[^{}]{0,100}\.entries\.push\(\{[^{}]{0,300}message:',data))
                 if verified_sink and param and {'amountUSD','description'} <= properties and body is not None and body.type == 'template_string':
                     emit(body, 'event message')

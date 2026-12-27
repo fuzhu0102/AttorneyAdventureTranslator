@@ -5,7 +5,7 @@ import json
 KEY = 'renderer/MasterDocumentViewer/docket hearing type'
 TEMPLATES = ('STATE v. {0}', 'Hon. {0}')
 SITE = re.compile(rb'children:(?P<n>[\w$]+)\?`\$\{(?P<row>[\w$]+)\.supervisorId\} - \$\{(?P=row)\.title\}`:(?P=row)\.title')
-DOMAIN = re.compile(rb'(?P<name>[\w$]+)=(?P<array>\[(?:"[A-Za-z][A-Za-z ]*"(?:,|(?=\])))+\])(?P<body>.{0,1000}?)\b(?P=name)\[Math\.floor\([\w$]+\(\)\*(?P=name)\.length\)\]\+` - STATE v\. \$\{')
+DOMAIN = re.compile(rb'(?P<name>[\w$]+)=(?P<array>\[(?:"[A-Za-z][A-Za-z ]*"(?:,|(?=\])))+\])(?P<body>.{0,1000}?)(?<![\w$])(?P=name)\[Math\.floor\([\w$]+\(\)\*(?P=name)\.length\)\]\+` - STATE v\. \$\{')
 
 def labels(data, name):
     if not re.search(r'(?:^|/)MasterDocumentViewer-[\w-]+\.js$', name) or len(SITE.findall(data)) != 1:

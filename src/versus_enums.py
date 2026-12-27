@@ -72,13 +72,25 @@ def patch(data, name):
 
 RENDERER = r'''
 const versusEnums = new Map(localization.versusEnums || []);
+let versusEnumsExactFolded;
+function versusEnumExactFolded() {
+  if (!versusEnumsExactFolded) {
+    versusEnumsExactFolded = new Map();
+    for (const [source, translation] of exact) {
+      const key = source.toLowerCase();
+      if (!versusEnumsExactFolded.has(key)) versusEnumsExactFolded.set(key, new Set());
+      versusEnumsExactFolded.get(key).add(translation);
+    }
+  }
+  return versusEnumsExactFolded;
+}
 function versusEnum(kind, value) {
   if (!['severity','source','role'].includes(kind) || typeof value !== 'string') return value;
   const known = versusEnums.get(kind + '\0' + value) ?? exact.get(value);
   if (known !== undefined) return known;
   // Only a proven evidence-source display may reuse an unambiguous variant.
   if (kind === 'source') {
-    const options = new Set([...exact].filter(([source]) => source.toLowerCase() === value.toLowerCase()).map(([,translation]) => translation));
+    const options = new Set(versusEnumExactFolded().get(value.toLowerCase()) || []);
     for (const [key, translation] of versusEnums) {
       if (key.startsWith('source\0') && key.slice(7).toLowerCase() === value.toLowerCase()) options.add(translation);
     }

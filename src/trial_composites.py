@@ -84,8 +84,9 @@ def patch(data, path, parse, walk, facade):
     helper = b'__attorneyTrialGlossary'
     while re.search(rb'(?<![\w$])' + helper + rb'(?![\w$])', data):
         helper += b'_'
-    changes = [(split.start(), split.end(), split.group(1) + b'=' + helper + b'Parts(' + split.group(2) + b',' + find.group(1) + b',' + split.group(3) + b')'),
-               (find.start(), find.end(), helper + b'Find(' + find.group(1) + b',' + find.group(3) + b')')]
+    changes = []
+    changes.append((split.start(), split.end(), split.group(1) + b'=' + helper + b'Parts(' + split.group(2) + b',' + find.group(1) + b',' + split.group(3) + b')'))
+    changes.append((find.start(), find.end(), helper + b'Find(' + find.group(1) + b',' + find.group(3) + b')'))
     for match in titles:
         changes.append((match.start(), match.end(), b'title:' + match.group(1) + b'(' + helper + b'Text(' + match.group(2) + b'.definition),' + match.group(2) + b'.term)'))
     for start, end, replacement in sorted(changes, reverse=True):
@@ -96,7 +97,11 @@ def patch(data, path, parse, walk, facade):
         result = re.sub(people, lambda m: m.group(1) + helper + b'People(' + m.group(2) + b')', result)
     imports = (b'import {trialGlossaryParts as ' + helper + b'Parts,trialGlossaryFind as ' + helper + b'Find,trialPeopleDescription as ' + helper + b'People,searchLocalize as ' + helper + b'Text} from ' + json.dumps('./' + facade).encode() + b';\n')
     result = imports + result
-    return data if parse(result, path).root_node.has_error else result
+    try:
+        parsed = parse(result, path)
+    except ValueError:
+        return data
+    return data if parsed.root_node.has_error else result
 
 
 RENDERER = r'''
@@ -116,28 +121,47 @@ function trialGlossaryTranslatedTerm(item) {
   if (typeof value!=='string' || value===item.term || value.trim().length<2) return undefined;
   return value;
 }
-function trialGlossaryParts(text, terms, originalPattern) {
-  if (typeof text!=='string' || !text || !Array.isArray(terms)) return text ? String(text).split(originalPattern) : [];
-  const translated=searchLocalize(text);
-  if (typeof translated!=='string' || translated===text) return text.split(originalPattern);
-  const entries=new Map();
+const trialGlossaryCache=new WeakMap();
+function trialGlossaryData(terms) {
+  const cached=trialGlossaryCache.get(terms);
+  if (cached!==undefined) return cached;
+  const entries=new Map(), lookup=new Map();
+  const add=(key,item)=>{
+    let items=lookup.get(key);
+    if (!items) { items=[]; lookup.set(key,items); }
+    if (!items.includes(item)) items.push(item);
+  };
   for (const item of terms) {
+    if (!item || typeof item.term!=='string') continue;
+    add(item.term.toLowerCase(),item);
     const word=trialGlossaryTranslatedTerm(item);
     if (!word) continue;
     const key=word.toLowerCase();
+    add(key,item);
     if (!entries.has(key)) entries.set(key,[]);
     entries.get(key).push(word);
   }
   const words=[...entries].filter(([,v])=>v.length===1).map(([,v])=>v[0]).sort((a,b)=>b.length-a.length);
-  if (!words.length) return [translated];
-  const escaped=words.map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
-  return translated.split(new RegExp('('+escaped.join('|')+')','gi'));
+  let regex=null;
+  if (words.length) {
+    const escaped=words.map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
+    regex=new RegExp('('+escaped.join('|')+')','gi');
+  }
+  const data={regex,lookup};
+  trialGlossaryCache.set(terms,data);
+  return data;
+}
+function trialGlossaryParts(text, terms, originalPattern) {
+  if (typeof text!=='string' || !text || !Array.isArray(terms)) return text ? String(text).split(originalPattern) : [];
+  const translated=searchLocalize(text);
+  if (typeof translated!=='string' || translated===text) return text.split(originalPattern);
+  const regex=trialGlossaryData(terms).regex;
+  if (!regex) return [translated];
+  return translated.split(regex);
 }
 function trialGlossaryFind(terms, word) {
   if (!Array.isArray(terms) || typeof word!=='string') return undefined;
-  const lower=word.toLowerCase();
-  const found=terms.filter(item=>typeof item?.term==='string' &&
-    (item.term.toLowerCase()===lower || trialGlossaryTranslatedTerm(item)?.toLowerCase()===lower));
-  return found.length===1 ? found[0] : undefined;
+  const found=trialGlossaryData(terms).lookup.get(word.toLowerCase());
+  return found && found.length===1 ? found[0] : undefined;
 }
 '''

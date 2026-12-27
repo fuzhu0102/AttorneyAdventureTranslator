@@ -148,6 +148,17 @@ RENDERER = r'''
 const financeNames = new Map(Object.entries(localization.financeNames || {}));
 const financeTemplates = Object.entries(localization.financeTemplates || {}).sort((a,b) =>
   b[0].replace(/\{\d+\}/g, '').length - a[0].replace(/\{\d+\}/g, '').length);
+const financeTemplateMatchers = financeTemplates.flatMap(([source, rule]) => {
+  const tokens = source.match(/\{\d+\}/g) || [];
+  if (tokens.length < 1 || tokens.length > 2 || tokens[0] !== '{0}' ||
+      (tokens.length === 2 && tokens[1] !== '{1}')) return [];
+  const fragments = source.split(/\{\d+\}/g);
+  if (fragments.every(x => !x)) return [];
+  const escaped = fragments.map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = '^' + escaped[0] + '(.+?)' + escaped[1] +
+    (tokens.length === 2 ? '(\\d+)' + escaped[2] : '') + '$';
+  return [{regex: new RegExp(pattern), tokens, rule}];
+});
 function financeFormat(rule, parts) {
   if (typeof rule !== 'string') return undefined;
   const tokens = rule.match(/\{\d+\}/g) || [];
@@ -158,16 +169,8 @@ function financeDescription(description) {
   if (typeof description !== 'string') return undefined;
   let translated = financeNames.get(description);
   if (translated === undefined) {
-    for (const [source, rule] of financeTemplates) {
-      const tokens = source.match(/\{\d+\}/g) || [];
-      if (tokens.length < 1 || tokens.length > 2 || tokens[0] !== '{0}' ||
-          (tokens.length === 2 && tokens[1] !== '{1}')) continue;
-      const fragments = source.split(/\{\d+\}/g);
-      if (fragments.every(x => !x)) continue;
-      const escaped = fragments.map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-      const pattern = '^' + escaped[0] + '(.+?)' + escaped[1] +
-        (tokens.length === 2 ? '(\\d+)' + escaped[2] : '') + '$';
-      const m = new RegExp(pattern).exec(description);
+    for (const {regex, tokens, rule} of financeTemplateMatchers) {
+      const m = regex.exec(description);
       if (!m) continue;
       const parts = [financeNames.get(m[1]) ?? m[1]];
       if (tokens.length === 2) parts.push(m[2]);

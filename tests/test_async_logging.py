@@ -1,8 +1,11 @@
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import batch_jobs
 import engine
 import run_log
@@ -48,6 +51,14 @@ class AsyncLoggingTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 batch_jobs.run(FakeProject(root), {}, False, Event(), lambda *args: None)
         self.assertEqual(log.call_args.kwargs, {'operation': 'submit', 'status': 'error', 'error': 'timeout'})
+
+    def test_batch_cancellation_is_logged_as_cancelled(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(run_log, 'write') as log, \
+             patch.object(batch_jobs, '_run', side_effect=engine.CancelledError('cancelled')):
+            with self.assertRaises(engine.CancelledError):
+                batch_jobs.run(FakeProject(root), {}, False, Event(), lambda *args: None)
+        self.assertEqual(log.call_args.kwargs,
+                         {'operation': 'submit', 'status': 'cancelled', 'error': 'none'})
 
     def test_classifier_failure_preserves_original_batch_exception(self):
         with tempfile.TemporaryDirectory() as root, patch.object(run_log, 'write'), \

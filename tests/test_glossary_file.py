@@ -45,6 +45,23 @@ class GlossaryFileTests(unittest.TestCase):
         self.assertEqual([x[2] for x in hits],['probable cause','原文'])
         self.assertEqual(gf.match('CAUSE', [('cause','原因')])[0][2], 'cause')
 
+    def test_translation_with_equals_stays_structured(self):
+        line='FTA = 未出庭 (FTA = Failure to Appear)'
+        terms=line+'\nCourt = 法院'
+        self.assertEqual(gf.filter_for_sources(terms,['FTA matter']), line)
+        rendered=engine._llm_text([{'id':'a','source':'FTA matter'}],{'glossary':terms},'zh-CN','quick')
+        self.assertIn(line, rendered)
+        self.assertNotIn('Court = 法院', rendered)
+        self.assertEqual(gf.merge(line, gf.parse('Court=法院'.encode(),'.txt')),
+                         line+'\nCourt = 法院')
+
+    def test_pair_rejects_unicode_line_separators(self):
+        for separator in ('\u2028', '\u2029', '\x85', '\x0b', '\x0c'):
+            for data in (f'a,"译{separator}文"\n'.encode(), f'"原{separator}文",译\n'.encode()):
+                with self.subTest(separator=separator, data=data), self.assertRaises(gf.GlossaryError) as caught:
+                    gf.parse(data, '.csv')
+                self.assertEqual(caught.exception.code, 'invalid_row')
+
 class GlossaryImportUITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls): cls.app = QApplication.instance() or QApplication(['glossary-test'])

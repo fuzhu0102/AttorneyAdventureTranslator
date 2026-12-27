@@ -15,22 +15,34 @@ def _clean(node, data, literal):
 
 
 
-def _cross_exam_array(array, data, walk, name):
+def _cross_exam_array(array, data, walk, name, cache=None):
     if array is None or array.type != 'array':
         return False
+    cache_key = array.id
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     parent = array.parent
     if parent is not None and parent.type == 'pair':
-        return name(parent.child_by_field_name('key'), data) == 'crossExamination'
+        result = name(parent.child_by_field_name('key'), data) == 'crossExamination'
+        if cache is not None:
+            cache[cache_key] = result
+        return result
     if parent is None or parent.type != 'variable_declarator' or parent.child_by_field_name('value') != array:
+        if cache is not None:
+            cache[cache_key] = False
         return False
     variable = parent.child_by_field_name('name')
     if variable is None or variable.type != 'identifier':
+        if cache is not None:
+            cache[cache_key] = False
         return False
     ident = data[variable.start_byte:variable.end_byte]
     scope = parent.parent
     while scope is not None and scope.type not in ('method_definition', 'function_declaration', 'function_expression', 'arrow_function'):
         scope = scope.parent
     if scope is None or scope.end_byte - scope.start_byte > 30000:
+        if cache is not None:
+            cache[cache_key] = False
         return False
     bindings = []
     references = []
@@ -55,7 +67,10 @@ def _cross_exam_array(array, data, walk, name):
                     nearest = nearest.parent
                 if nearest == scope:
                     references.append(node)
-    return len(bindings) == 1 and bindings[0] == parent and len(references) == 1 and not writes
+    result = len(bindings) == 1 and bindings[0] == parent and len(references) == 1 and not writes
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 _HEARING_CATEGORIES = {
@@ -88,6 +103,9 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
     import panel_actions
     panel_actions.collect(screen, path, root, data, groups, walk, name, literal, evidence)
     sites = evidence.setdefault(_KEY, {})
+    cross_exam_cache = {}
+    consult_cache = {}
+    jsx_cache = {}
     for group, values in groups.items():
         if not isinstance(group, tuple) or not group or group[0] != path:
             continue
@@ -121,7 +139,7 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
             array = obj.parent if obj is not None else None
             prop = array.parent if array is not None and array.type == 'array' else None
             container = name(prop.child_by_field_name('key'), data) if prop is not None and prop.type == 'pair' else None
-            if (not item.key.endswith('/variable') and field == 'label' and _cross_exam_array(array, data, walk, name)
+            if (not item.key.endswith('/variable') and field == 'label' and _cross_exam_array(array, data, walk, name, cross_exam_cache)
                     and {'id', 'label', 'question', 'answer', 'type', 'intent', 'damage'} <= fields.keys()):
                 question = _clean(fields.get('question'), data, literal)
                 if question:
@@ -184,11 +202,21 @@ def collect(screen, path, root, data, groups, walk, name, literal, evidence):
                 if panel_role or item.key.endswith('/children'):
                     node = root.descendant_for_byte_range(position, position + 1)
                     while node is not None and node.end_byte - node.start_byte <= 2500:
-                        buttons = []
-                        for child in walk(node):
-                            parsed = panel_actions._jsx(child, data, name)
-                            if parsed and 'onClick' in parsed[1]:
-                                buttons.append((child, parsed[1]))
+                        if node.id in consult_cache:
+                            buttons = consult_cache[node.id]
+                        else:
+                            buttons = []
+                            for child in walk(node):
+                                if child.id in jsx_cache:
+                                    parsed = jsx_cache[child.id]
+                                else:
+                                    parsed = panel_actions._jsx(child, data, name)
+                                    jsx_cache[child.id] = parsed
+                                if parsed and 'onClick' in parsed[1]:
+                                    buttons.append((child, parsed[1]))
+                                if len(buttons) > 1:
+                                    break
+                            consult_cache[node.id] = buttons
                         if len(buttons) == 1:
                             button_node, button_fields = buttons[0]
                             marker = _clean(button_fields.get('data-testid'), data, literal)

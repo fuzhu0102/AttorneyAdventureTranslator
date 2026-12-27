@@ -19,9 +19,20 @@ _SPEAKER_DICTIONARY = re.compile(rb'(?P<map>[\w$]+)=\{COURT:"var\(--color-warnin
 _SPEAKER = re.compile(rb'(className:"font-bold",style:\{color:(?P<map>[\w$]+)\[(?P<obj>[\w$]+)\.speaker\]\},children:\[)(?P=obj)\.speaker(,": "\])')
 
 
+def _locale_script(target):
+    if not isinstance(target, str):
+        return ''
+    parts = target.lower().replace('_', '-').split('-')
+    if not parts or parts[0] != 'zh':
+        return ''
+    if any(part in {'hant', 'tw', 'hk', 'mo'} for part in parts[1:]):
+        return 'hant'
+    return 'hans'
+
+
 def aliases(entries, target):
     """Return mappings from verified same-screen labels; locked entries win."""
-    if not isinstance(target, str) or target.lower().replace('_','-') not in {'zh-cn','zh-hans','zh-hans-cn'}:
+    if not _locale_script(target):
         return []
     if not isinstance(entries, list): return []
     result=[]
@@ -34,7 +45,7 @@ def aliases(entries, target):
 
 def speaker_aliases(entries, target):
     """Use only complete role-label entries with a unique, unlocked translation."""
-    if not isinstance(target,str) or target.lower().replace('_','-') not in {'zh-cn','zh-hans','zh-hans-cn'} or not isinstance(entries,list):return []
+    if not _locale_script(target) or not isinstance(entries,list):return []
     sources={'COURT':'Court','DEFENSE':'DEFENSE','STATE':'PROSECUTION','WITNESS':'WITNESS','CLERK':'Clerk'}
     result=[]
     for role, source in sources.items():

@@ -112,6 +112,7 @@ def patch(data, name):
 
 
 RENDERER = r'''
+const plannerMinuteRules = new Map(localization.plannerMinutes || []);
 function plannerWitnessDetail(row) {
   if (!row || row.action !== 'schedule_witness_interviews' || typeof row.detail !== 'string') return row?.detail;
   const value = row.detail;
@@ -124,7 +125,7 @@ function plannerWitnessDetail(row) {
   return result === nested ? value : result;
 }
 function plannerMinutes(value) {
-  const rule = new Map(localization.plannerMinutes || []).get('{0} min');
+  const rule = plannerMinuteRules.get('{0} min');
   return typeof value === 'number' && Number.isFinite(value) && typeof rule === 'string' && (rule.match(/\{0\}/g)||[]).length === 1 ? rule.replace('{0}', () => String(value)) : `${value}m`;
 }
 const plannerActions = new Map(localization.plannerActions || []);

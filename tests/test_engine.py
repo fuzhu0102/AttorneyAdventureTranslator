@@ -111,6 +111,40 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("自定义复核要求", prompt)
         self.assertNotIn(engine.DEFAULT_REVIEW_PROMPT.splitlines()[0], prompt)
 
+    def test_all_legacy_review_prompts_upgrade_before_compact_computation(self):
+        import messages
+        import prompt_legacy_v015
+        import prompt_legacy_v017
+        import prompt_legacy_v018b1
+        import prompt_legacy_v018b3
+        import prompt_legacy_v018b7
+        import prompt_legacy_v018b20
+        data = [entry(source="The witness saw Exhibit {0}.", translation="证人看到证物 {0}。")]
+        legacy_pairs = [
+            (engine.LEGACY_DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN, "en"),
+            (engine.V016_REVIEW_PROMPT, "zh-CN"),
+            (messages.V016_REVIEW_PROMPT_EN, "en"),
+            (prompt_legacy_v017.DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN, "en"),
+            (prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT_EN, "en"),
+            (prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT_EN, "en"),
+            (prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT_EN, "en"),
+            (prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT_EN, "en"),
+            (prompt_legacy_v015.DEFAULT_REVIEW_PROMPT, "zh-CN"),
+            (prompt_legacy_v015.DEFAULT_REVIEW_PROMPT_EN, "en"),
+        ]
+        for legacy, language in legacy_pairs:
+            with self.subTest(language=language, legacy=legacy[:30]):
+                expected = engine._llm_text(data, dict(self.config, ui_language=language), "zh-CN", "suggestions")
+                actual = engine._llm_text(data, dict(self.config, review_prompt=legacy, ui_language=language),
+                                          "zh-CN", "suggestions")
+                self.assertEqual(actual, expected)
+
 
 class AdapterTests(unittest.TestCase):
     def test_partial_translation_matches_ids_and_rejects_bad_placeholders(self):
@@ -124,6 +158,26 @@ class AdapterTests(unittest.TestCase):
         retry = engine._llm_text(data[:1], config | {"retry_feedback": result.rejected}, "zh-CN", "quick")
         self.assertIn('"retry_feedback"', retry)
         self.assertNotIn(data[1]["source"], retry)
+
+    def test_partial_place_placeholder_feedback_lists_place_markers(self):
+        data = [entry(placeholders=["{0}"], source="State of Blorshington v. {0}.")]
+        config = {"provider": "Ollama", "model": "test", "accept_partial_results": True}
+        response = completion([("line-1", "[LOCX99]州诉{0}。")])
+        with patch.object(engine, "_llm_request", return_value=response):
+            result = engine.translate(data, "zh-CN", config, Event())
+        reason = result.rejected["line-1"]
+        self.assertIn("地名占位符", reason)
+        self.assertNotIn("占位符及出现次数应为 {}", reason)
+        self.assertIn("LOC1", reason)
+
+    def test_retry_feedback_instruction_follows_ui_language(self):
+        data = [entry()]
+        config = {"prompt": "{text}", "retry_feedback": {"line-1": "错误"}}
+        chinese = engine._llm_text(data, config, "zh-CN", "quick")
+        english = engine._llm_text(data, dict(config, ui_language="en"), "zh-CN", "quick")
+        self.assertIn("本次仅处理待处理列表中的条目。", chinese)
+        self.assertIn("Process only the entries in the pending list.", english)
+        self.assertNotIn("本次仅处理待处理列表中的条目。", english)
 
     def test_partial_cutoff_salvages_complete_rows_and_rejects_duplicate_ids(self):
         data = [entry(key, "Order.") for key in ("a", "b", "c")]
@@ -153,6 +207,22 @@ class AdapterTests(unittest.TestCase):
         self.assertIn('初稿 {0}', request.call_args.args[-1])
         self.assertIn('"retry_feedback"', request.call_args.args[-1])
         self.assertEqual(result.accepted, {"line-1": "证人看见了证物 {0}。"})
+
+    def test_hybrid_secondary_receives_ui_language(self):
+        seen = {}
+
+        def polish(provider, entries, target, config, cancel, mode):
+            seen.update(config)
+            return {"line-1": "证人看见了证物 {0}。"}
+
+        config = {"provider": "DeepL Pro", "api_key": "fake", "mode": "hybrid",
+                  "ui_language": "en",
+                  "secondary": {"provider": "Ollama", "model": "test"}}
+        with patch.object(engine, "_traditional_translate", return_value={"line-1": "初稿 {0}"}), \
+                patch.object(engine, "_llm_translate", side_effect=polish):
+            result = engine.translate([entry()], "zh-CN", config, Event())
+        self.assertEqual(seen.get("ui_language"), "en")
+        self.assertEqual(result, {"line-1": "证人看见了证物 {0}。"})
 
     def test_deepl_masks_and_restores_xml_with_whitespace(self):
         data = [entry(source="  A < B, {0} and {0}.\n"), entry("line-2", "\t")]

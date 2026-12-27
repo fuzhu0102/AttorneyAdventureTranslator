@@ -157,19 +157,28 @@ function sentenceHearing(value) {
     + conditionRule.replace('{0}', () => output);
 }
 const sentenceEnvelopeMatchers = (localization.sentenceEnvelopeRules || []).flatMap(([source, translated]) => {
-  if (!source.startsWith('Case {0} ') || translated.split('{0}').length !== 2 || translated.split('{1}').length !== 2) return [];
+  if (typeof source !== 'string' || typeof translated !== 'string' ||
+      source.split('{0}').length !== 2 || source.split('{1}').length !== 2 ||
+      translated.split('{0}').length !== 2 || translated.split('{1}').length !== 2) return [];
   const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const parts = translated.split(/(\{[01]\})/), order = [];
-  let pattern = '^';
-  for (const part of parts) {
-    if (part === '{0}') { order.push(0); pattern += '([A-Z]{1,8}-\\d{4}-\\d+)'; }
-    else if (part === '{1}') { order.push(1); pattern += '([\\s\\S]+?)'; }
-    else pattern += escape(part);
-  }
-  return [{translated, order, regex: new RegExp(pattern + '$')}];
+  const caseRule = source.startsWith('Case {0} ');
+  const slot0 = caseRule ? '([A-Z]{1,8}-\\d{4}-\\d+)' : '([\\s\\S]+?)';
+  const build = pattern => {
+    const parts = pattern.split(/(\{[01]\})/), order = [];
+    let regex = '^';
+    for (const part of parts) {
+      if (part === '{0}') { order.push(0); regex += slot0; }
+      else if (part === '{1}') { order.push(1); regex += '([\\s\\S]+?)'; }
+      else regex += escape(part);
+    }
+    return {translated, order, regex: new RegExp(regex + '$')};
+  };
+  const entries = [build(translated)];
+  if (source !== translated) entries.push(build(source));
+  return entries;
 });
 function sentenceEnvelope(value) {
-  if (typeof value !== 'string' || value.length > 8192 || /[\r\n]/.test(value) || !/[A-Z]{1,8}-\d{4}-\d+/.test(value)) return;
+  if (typeof value !== 'string' || value.length > 8192 || /[\r\n]/.test(value)) return;
   const leading = /^\s*/.exec(value)[0], text = value.slice(leading.length);
   for (const {translated, order, regex} of sentenceEnvelopeMatchers) {
     const match = regex.exec(text);
@@ -177,7 +186,8 @@ function sentenceEnvelope(value) {
     const original = match[order.indexOf(1)+1], localized = sentenceDisplay(original);
     if (localized === undefined) continue;
     const marker = '__AAT_SENTENCE_SLOT__';
-    const result = translated.replace('{0}', () => match[order.indexOf(0)+1]).replace('{1}', () => marker);
+    const slot0 = match[order.indexOf(0)+1];
+    const result = translated.replace('{0}', () => exact.get(slot0) ?? slot0).replace('{1}', () => marker);
     return leading + result.replace(marker, () => localized);
   }
 }

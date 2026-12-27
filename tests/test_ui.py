@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -490,6 +490,106 @@ class UITests(unittest.TestCase):
         self.assertTrue(all(ui.HELP["复核范围"]))
         self.assertNotEqual(ui.ENGLISH["继续上次翻译"], "继续上次翻译")
         self.assertNotEqual(ui.ENGLISH["扫描后项目状态无效。"], "扫描后项目状态无效。")
+
+    def test_english_dialogs_use_close_off_ok_and_cancel(self):
+        ui.set_language(self.app, "en")
+        run_log = ui.RunLogDialog(None)
+        try:
+            self.assertIn("Close", [control.text() for control in run_log.findChildren(QPushButton)])
+        finally:
+            run_log.close()
+            run_log.deleteLater()
+        suggestions = ui.ReviewSuggestions(None, [])
+        try:
+            self.assertIn("Close", [control.text() for control in suggestions.findChildren(QPushButton)])
+        finally:
+            suggestions.close()
+            suggestions.deleteLater()
+        parameters = ui.ModelParameters(None, "OpenAI", "gpt-test", {}, {})
+        try:
+            labels = [parameters.thinking.itemText(index) for index in range(parameters.thinking.count())]
+            self.assertIn("Off", labels)
+            button_texts = [control.text() for control in parameters.findChildren(QPushButton)]
+            self.assertIn("OK", button_texts)
+            self.assertIn("Cancel", button_texts)
+        finally:
+            parameters.close()
+            parameters.deleteLater()
+        self.app.processEvents()
+
+    def test_import_glossary_all_duplicates_shows_notice(self):
+        path = self.data / "terms.csv"
+        path.write_text("Source,Translation\nCase,案件\n", encoding="utf-8")
+        window = self.make_window()
+        window.glossary.setPlainText("Case = 案件")
+        with patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                patch.object(ui.QMessageBox, "information") as information:
+            window.import_glossary()
+        information.assert_called_once()
+        self.assertIn("未新增", information.call_args.args[2])
+        self.assertEqual(window.glossary.toPlainText(), "Case = 案件")
+
+    def test_translation_and_batch_jobs_pass_ui_language(self):
+        window = self.make_window()
+        window.project_folder = str(self.data)
+        window.project_target = "zh-CN"
+        window.folder.setText(str(self.data))
+        window.set_target("zh-CN")
+        captured = {}
+
+        class Project:
+            entries = [{"id": "a", "source": "Hello", "translation": "", "locked": False}]
+            version = "1"
+            installed = False
+            unfinished_ids = set()
+            review_remaining = 0
+
+            def batch_pending(self):
+                return False
+
+            def translate(self, config, *args):
+                captured["translate"] = dict(config)
+                return "done"
+
+            def batch_translate(self, config, *args):
+                captured["batch"] = dict(config)
+                return "done"
+
+        window.project = Project()
+        window.change_language("en")
+        ui.set_combo(window.primary_fields.provider, "Ollama")
+        window.primary_fields.model.setText("test-model")
+
+        def start_job(name, action, done, **kwargs):
+            job = SimpleNamespace(cancel=Event(), progress=SimpleNamespace(emit=lambda *args: None))
+            done(action(job))
+
+        with patch.object(window, "start_job", side_effect=start_job):
+            window.start_translation()
+        self.assertEqual(captured["translate"]["ui_language"], "en")
+
+        ui.set_combo(window.primary_fields.provider, "Custom")
+        window.primary_fields.base_url.setText("https://example.test/v1")
+        window.primary_fields.model.setText("test-model")
+        with patch.object(window, "start_job", side_effect=start_job), \
+                patch.object(ui, "confirm", return_value=True):
+            window.batch_translation()
+        self.assertEqual(captured["batch"]["ui_language"], "en")
+
+    def test_batch_translation_switches_to_settings_on_incompatible_provider(self):
+        window = self.make_window()
+        window.project_folder = str(self.data)
+        window.project_target = "zh-CN"
+        window.folder.setText(str(self.data))
+        window.set_target("zh-CN")
+        window.project = SimpleNamespace(
+            entries=[], version="1", installed=False, unfinished_ids=set(), review_remaining=0,
+            batch_pending=lambda: False,
+        )
+        with patch.object(window, "change_page") as change_page, patch.object(ui, "offer_error") as error:
+            window.batch_translation()
+        change_page.assert_called_once_with(2)
+        error.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -61,4 +61,8 @@ def patch(data, path, parse, facade):
         end = match.end(4)
         data = data[:start] + helper + b'(' + data[start:end] + b')' + data[end:]
     data = b'import {searchLocalize as ' + helper + b'} from ' + json.dumps('./' + facade).encode() + b';\n' + data
-    return data if not parse(data, path).root_node.has_error else original
+    try:
+        parsed = parse(data, path)
+    except ValueError:
+        return original
+    return original if parsed.root_node.has_error else data

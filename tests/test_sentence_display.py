@@ -51,3 +51,16 @@ assert.equal(sentenceDisplay(' 1 day jail, 1 day jail'),' 监禁1天, 1 day jail
 '''
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'run.cjs';p.write_text(script,encoding='utf8');subprocess.run(['node',str(p)],check=True)
+
+    @unittest.skipUnless(shutil.which('node'),'Node required')
+    def test_attended_envelope_without_case_number_translates_sentence(self):
+        rules=[('{0} days jail, all suspended','监禁{0}天，全部暂缓')]
+        envelope=[('Attended {0}. The court pronounced: {1}.','出席了{0}。法庭宣判：{1}。')]
+        script='const localization={sentenceRules:'+json.dumps(rules,ensure_ascii=False)+',sentenceEnvelopeRules:'+json.dumps(envelope,ensure_ascii=False)+'};const exact=new Map([["Sentencing Hearing","量刑听证"]]);'+mod.RENDERER+r'''
+const assert=require('assert');
+assert.equal(sentenceEnvelope('出席了量刑听证。法庭宣判：364 days jail, all suspended。'),'出席了量刑听证。法庭宣判：监禁364天，全部暂缓。');
+assert.equal(sentenceEnvelope('Attended Sentencing Hearing. The court pronounced: 364 days jail, all suspended.'),'出席了量刑听证。法庭宣判：监禁364天，全部暂缓。');
+assert.equal(sentenceEnvelope('Attended Sentencing Hearing. The court pronounced: unknown text.'),undefined);
+'''
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'run.cjs';p.write_text(script,encoding='utf8');subprocess.run(['node',str(p)],check=True)

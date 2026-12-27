@@ -1,5 +1,6 @@
-import json,shutil,subprocess,tempfile,unittest
+import json,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import game,appeal_display as a
 
 class AppealDisplayTests(unittest.TestCase):

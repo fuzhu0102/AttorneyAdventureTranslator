@@ -80,17 +80,33 @@ export function chargeField(runtime, inputProps, policeArrayOrNull) {
     return q.length >= 2 && ([row.name,row.translation,...(row.aliases||[]),...(row.name.toLowerCase()==='driving under the influence'?['酒驾','醉驾']:[])].filter(Boolean).some(term=>term.toLowerCase().includes(q)) || chargeDistance(q,row.name.toLowerCase())<=2);
   }).map(row=>({input:p,row}))).slice(0,4);
   const preserveAttempt=(input,name)=>/^attempted\s+/i.test(input)?'Attempted '+name:/^未遂/.test(input)?'未遂'+name:/未遂$/.test(input)?name+'未遂':name;
-  const zh=chargeLocale.toLowerCase().startsWith('zh');
+  const chargeLocaleKey=String(chargeLocale || '').toLowerCase().replace(/_/g,'-');
+  const chargeScript=/^zh(?:-|$)/.test(chargeLocaleKey)
+    ? (chargeLocaleKey.split('-').some(part=>part==='hant'||part==='tw'||part==='hk'||part==='mo') ? 'hant' : 'hans')
+    : '';
+  const chargeText=chargeScript==='hant' ? {
+    suggestions:'警方建議：', restore:'恢復建議', recognized:'已識別：',
+    ambiguous:'存在歧義，請選擇：', unrecognized:'未識別罪名，提交後可能被判為證據不支持：',
+    use:'確認替換為 ', choose:'選擇罪名', search:'搜尋中文、英文或別名'
+  } : chargeScript==='hans' ? {
+    suggestions:'警方建议：', restore:'恢复建议', recognized:'已识别：',
+    ambiguous:'存在歧义，请选择：', unrecognized:'未识别罪名，提交后可能被判为证据不支持：',
+    use:'确认替换为 ', choose:'选择罪名', search:'搜索中文、英文或别名'
+  } : {
+    suggestions:'Police suggestions: ', restore:'Restore suggestions', recognized:'Recognized: ',
+    ambiguous:'Ambiguous, choose: ', unrecognized:'Unrecognized charge; evidence may not support it: ',
+    use:'Use ', choose:'Choose charges', search:'Search charges'
+  };
   const panelStyle={width:'100%',flex:'1 1 0',minWidth:0,color:'#e2e8f0',overflowWrap:'anywhere'};
   const filter=(root,q)=>{for(const item of root.querySelectorAll('[data-charge-search]')){const show=item.dataset.chargeSearch.includes(q.trim().toLowerCase());item.hidden=!show;item.style.display=show?'flex':'none';}};
   return hs('div',{className:'space-y-2',style:panelStyle,children:[
     h('input',{...inputProps,style:{...inputProps.style,width:'100%',boxSizing:'border-box'},placeholder:typeof inputProps.placeholder === 'string' && typeof searchLocalize === 'function' ? searchLocalize(inputProps.placeholder) : inputProps.placeholder}),
-    suggestions.length ? hs('div',{className:'text-sm text-slate-300',children:[chargeLocale.toLowerCase().startsWith('zh')?'警方建议：':'Police suggestions: ',suggestions.map(x=>{const found=chargeAliases.get(String(x).toLowerCase());const name=found?.size===1?[...found][0]:String(x);const row=candidates.find(r=>r.name===name);return row?label(row):String(x)}).join('、'),h('button',{type:'button',className:'ml-2 underline',onClick:()=>update(suggestions.join(', ')),children:chargeLocale.toLowerCase().startsWith('zh')?'恢复建议':'Restore suggestions'})]}) : null,
-    ...parts.map((p,index)=>{const value=chargeResolve(p);if (sameAsPolice && value) return null;const row=candidates.find(x=>x.name === (value||'').replace(/^Attempted /,''));const matches=chargeAliases.get(clean(p).toLowerCase());return h('div',{style:{fontSize:'0.8rem',color:'#cbd5e1',overflowWrap:'anywhere'},children:value ? (zh?'已识别：':'Recognized: ')+(value.startsWith('Attempted ')?(zh?'未遂 / Attempted ':'Attempted '):'')+(row?label(row):value) : matches && matches.size>1 ? (zh?'存在歧义，请选择：':'Ambiguous, choose: ')+[...matches].join(' / ') : (zh?'未识别罪名，提交后可能被判为证据不支持：':'Unrecognized charge; evidence may not support it: ')+p}, index)}),
-    ...near.map(({input,row})=>h('button',{type:'button',className:'mr-2 underline text-sm',onClick:()=>update(parts.map(p=>p===input?preserveAttempt(input,row.name):p).join(', ')),children:(chargeLocale.toLowerCase().startsWith('zh')?'确认替换为 ':'Use ')+label(row)}, input+row.id)),
+    suggestions.length ? hs('div',{className:'text-sm text-slate-300',children:[chargeText.suggestions,suggestions.map(x=>{const found=chargeAliases.get(String(x).toLowerCase());const name=found?.size===1?[...found][0]:String(x);const row=candidates.find(r=>r.name===name);return row?label(row):String(x)}).join(chargeScript?'、':', '),h('button',{type:'button',className:'ml-2 underline',onClick:()=>update(suggestions.join(', ')),children:chargeText.restore})]}) : null,
+    ...parts.map((p,index)=>{const value=chargeResolve(p);if (sameAsPolice && value) return null;const row=candidates.find(x=>x.name === (value||'').replace(/^Attempted /,''));const matches=chargeAliases.get(clean(p).toLowerCase());return h('div',{style:{fontSize:'0.8rem',color:'#cbd5e1',overflowWrap:'anywhere'},children:value ? chargeText.recognized+(value.startsWith('Attempted ')?(chargeScript?'未遂 / Attempted ':'Attempted '):'')+(row?label(row):value) : matches && matches.size>1 ? chargeText.ambiguous+[...matches].join(' / ') : chargeText.unrecognized+p}, index)}),
+    ...near.map(({input,row})=>h('button',{type:'button',className:'mr-2 underline text-sm',onClick:()=>update(parts.map(p=>p===input?preserveAttempt(input,row.name):p).join(', ')),children:chargeText.use+label(row)}, input+row.id)),
     hs('details',{className:'rounded border border-slate-600 p-2',children:[
-      h('summary',{children:chargeLocale.toLowerCase().startsWith('zh')?'选择罪名':'Choose charges'}),
-      h('input',{type:'search',style:{width:'100%',boxSizing:'border-box',marginTop:'0.5rem',color:'#f8fafc',background:'#1e293b'},placeholder:chargeLocale.toLowerCase().startsWith('zh')?'搜索中文、英文或别名':'Search charges',
+      h('summary',{children:chargeText.choose}),
+      h('input',{type:'search',style:{width:'100%',boxSizing:'border-box',marginTop:'0.5rem',color:'#f8fafc',background:'#1e293b'},placeholder:chargeText.search,
         onInput:event=>filter(event.currentTarget.parentElement,event.currentTarget.value)}),
       h('div',{style:{marginTop:'0.5rem',maxHeight:'14rem',overflowY:'auto'},ref:node=>{if(node){const input=node.parentElement.querySelector('input[type=search]');if(input)filter(node.parentElement,input.value);}},children:candidates.map(row=>hs('label',{style:{display:'flex',gap:'0.5rem',padding:'0.25rem',overflowWrap:'anywhere'},'data-charge-search':[row.name,row.translation,...(row.aliases||[]),...(row.name.toLowerCase()==='driving under the influence'?['酒驾','醉驾']:[])].filter(Boolean).join(' ').toLowerCase(),children:[h('input',{type:'checkbox','aria-label':label(row),checked:selected.has(row.name),onChange:()=>toggle(row.name)}),label(row)+(row.aliases?.length?' ('+row.aliases.join(', ')+')':'')]},row.id))})
     ]}, 'charge-picker-details')

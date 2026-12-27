@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 import game
 import runtime_analysis
 
@@ -95,6 +96,67 @@ class AnalysisTests(unittest.TestCase):
     def test_constant_value_is_not_guessed_dynamic(self):
         rows=[{'text':f'Discovery deadline {n}d (2026-02-06)','kind':'text','count':1} for n in (7,14,21)]
         self.assertTrue(all(x['kind']=='suspect' for x in runtime_analysis.analyze(rows,[])))
+
+    def test_equal_translation_is_not_reported_as_failed(self):
+        for translation in ('RCW 9.94A.411(2)', '  RCW 9.94A.411(2)\n'):
+            entry={'id':'law','source':'RCW 9.94A.411(2)','translation':translation}
+            for kind in ('text','failed'):
+                with self.subTest(kind=kind, translation=translation):
+                    result=runtime_analysis.analyze([{'text':'RCW 9.94A.411(2)','kind':kind,'count':1}],[entry])
+                    self.assertEqual(len(result),1)
+                    self.assertNotEqual(result[0]['kind'],'failed')
+                    self.assertEqual(result[0]['source'],'RCW 9.94A.411(2)')
+
+    def test_overlapping_span_chain_uses_last_kept_end(self):
+        class Match:
+            def __init__(self,start,end): self.start_byte=start; self.end_byte=end
+            def start(self): return self.start_byte
+            def end(self): return self.end_byte
+            def group(self,*_): return '123'
+        class FakeNumber:
+            def finditer(self,text): return iter([Match(0,10),Match(2,4),Match(5,6)])
+        class NoPerson:
+            def finditer(self,text): return iter(())
+        suffix='mnopqrstuvwxyz'
+        texts=['abcdefghij'+suffix,'klmnopqrst'+suffix,'uvwxyzABCD'+suffix]
+        records=[{'text':text,'kind':'text','count':1} for text in texts]
+        with patch.object(runtime_analysis,'_NUMBER',FakeNumber()), patch.object(runtime_analysis,'_PERSON',NoPerson()):
+            result=runtime_analysis.analyze(records,[])
+        self.assertEqual(len(result),1)
+        self.assertEqual((result[0]['kind'],result[0]['source']),('template','{0}'+suffix))
+        self.assertEqual(result[0]['members'],texts)
+
+    def test_same_start_overlap_keeps_longer_span(self):
+        class Match:
+            def __init__(self,start,end): self.start_byte=start; self.end_byte=end
+            def start(self): return self.start_byte
+            def end(self): return self.end_byte
+            def group(self,*_): return '123'
+        class FakeNumber:
+            def finditer(self,text): return iter([Match(0,4),Match(0,10)])
+        class NoPerson:
+            def finditer(self,text): return iter(())
+        suffix='mnopqrstuvwxyz'
+        texts=['abcdefghij'+suffix,'klmnopqrst'+suffix,'uvwxyzABCD'+suffix]
+        records=[{'text':text,'kind':'text','count':1} for text in texts]
+        with patch.object(runtime_analysis,'_NUMBER',FakeNumber()), patch.object(runtime_analysis,'_PERSON',NoPerson()):
+            result=runtime_analysis.analyze(records,[])
+        self.assertEqual(len(result),1)
+        self.assertEqual((result[0]['kind'],result[0]['source']),('template','{0}'+suffix))
+
+    def test_under_evidenced_numeric_bucket_groups_duplicate_texts(self):
+        records=[{'text':'The court scheduled 1 hearings today.','kind':'text','count':2,'context':'calendar'},
+                 {'text':'The court scheduled 1 hearings today.','kind':'text','count':3},
+                 {'text':'The court scheduled 2 hearings today.','kind':'text','count':4,'context':'docket'}]
+        result=runtime_analysis.analyze(records,[])
+        by_source={row['source']:row for row in result}
+        self.assertEqual(set(by_source),{'The court scheduled 1 hearings today.','The court scheduled 2 hearings today.'})
+        first=by_source['The court scheduled 1 hearings today.']
+        self.assertEqual((first['kind'],first['count'],first['samples'],first['context'],first['members']),
+                         ('suspect',5,['The court scheduled 1 hearings today.'],'calendar',['The court scheduled 1 hearings today.']))
+        second=by_source['The court scheduled 2 hearings today.']
+        self.assertEqual((second['kind'],second['count'],second['samples'],second['context']),
+                         ('suspect',4,['The court scheduled 2 hearings today.'],'docket'))
 
     def test_verified_deadline_requires_known_translated_label(self):
         record={'kind':'text','text':'Discovery deadline 21d (2026-02-06)','count':1}

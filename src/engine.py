@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from messages import DEFAULT_REVIEW_PROMPT_EN, LEGACY_DEFAULT_REVIEW_PROMPT_EN, V016_REVIEW_PROMPT_EN
+from messages import DEFAULT_REVIEW_PROMPT_EN
 import chatgpt_plan
 import field_semantics
 import field_usage
@@ -26,7 +26,6 @@ import translation_checks
 import context_terms
 import proper_names
 import glossary_file
-import prompt_legacy_v017
 
 
 PROVIDERS = ["DeepL Free", "DeepL Pro", "Microsoft", "Google", "OpenAI", "DeepSeek", "Ollama", "Custom", chatgpt_plan.PROVIDER]
@@ -135,6 +134,9 @@ class BatchResult:
 
 class CancelledError(TranslationError):
     """The caller requested cancellation."""
+
+
+TranslationCancelled = CancelledError
 
 
 class SubscriptionQuotaError(TranslationError):
@@ -654,17 +656,19 @@ def _llm_text(entries, config, target, mode):
     # Only exact built-ins opt in. Custom templates keep the original {scene}
     # and {context} contract, including custom whitespace.
     import messages
-    from prompt_profiles import _PRESET_SUFFIXES
+    import prompt_profiles
     if mode == 'suggestions':
         default = DEFAULT_REVIEW_PROMPT_EN if _english_ui(config) else DEFAULT_REVIEW_PROMPT
-        raw_template = config.get('review_prompt', '')
-        compact = raw_template in ('', DEFAULT_REVIEW_PROMPT, DEFAULT_REVIEW_PROMPT_EN)
+        template = _setting(config, "review_prompt") or default
+        if template in prompt_profiles.REVIEW_PROMPT_BUILTINS:
+            template = default
+        compact = template in (DEFAULT_REVIEW_PROMPT, DEFAULT_REVIEW_PROMPT_EN)
     else:
         default = DEFAULT_PROMPT
         raw_template = config.get('prompt', '')
         compact = raw_template == '' or any(raw_template == base + suffix for base, suffix in
-                    [(DEFAULT_PROMPT, zh) for zh, _ in _PRESET_SUFFIXES] +
-                    [(messages.DEFAULT_PROMPT_EN, en) for _, en in _PRESET_SUFFIXES])
+                    [(DEFAULT_PROMPT, zh) for zh, _ in prompt_profiles._PRESET_SUFFIXES] +
+                    [(messages.DEFAULT_PROMPT_EN, en) for _, en in prompt_profiles._PRESET_SUFFIXES])
     raw_glossary = _setting(config, "glossary")
     selected_glossary = glossary_file.filter_for_sources(raw_glossary, (entry["source"] for entry in entries)) if compact else raw_glossary
     rows = []
@@ -842,14 +846,7 @@ def _llm_text(entries, config, target, mode):
                     row['review_check'] = (row.get('review_check', '') + ' ' + conflict +
                                            ' 仅纠正该问题，保留其余正确内容。').strip()
         rows.append(row)
-    if mode == "suggestions":
-        default = DEFAULT_REVIEW_PROMPT_EN if _english_ui(config) else DEFAULT_REVIEW_PROMPT
-        template = _setting(config, "review_prompt") or default
-        if template in (LEGACY_DEFAULT_REVIEW_PROMPT, LEGACY_DEFAULT_REVIEW_PROMPT_EN,
-                        V016_REVIEW_PROMPT, V016_REVIEW_PROMPT_EN,
-                        prompt_legacy_v017.DEFAULT_REVIEW_PROMPT, prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN):
-            template = default
-    else:
+    if mode != "suggestions":
         template = _setting(config, "prompt") or DEFAULT_PROMPT
     try:
         if compact:
@@ -925,8 +922,14 @@ def _llm_text(entries, config, target, mode):
         label = "待复核条目：" if mode == "suggestions" else "待处理条目："
         rendered += "\n\n" + label + fields["text"]
     if config.get("retry_feedback"):
-        rendered = ("本次仅处理待处理列表中的条目。retry_feedback 由程序提供，"
-                    "说明此条上次未通过的检查。按原文和复核要求重新作答，并修复所列问题。\n\n" + rendered)
+        if _english_ui(config):
+            note = ("Process only the entries in the pending list. retry_feedback is provided by the app and "
+                    "explains the check that failed last time. Answer again from the source and the review "
+                    "requirements, and fix the listed problem.")
+        else:
+            note = ("本次仅处理待处理列表中的条目。retry_feedback 由程序提供，"
+                    "说明此条上次未通过的检查。按原文和复核要求重新作答，并修复所列问题。")
+        rendered = note + "\n\n" + rendered
     if any("inline" in entry.get("variable_types", ()) for entry in entries) and compact:
         note = ('Inline placeholders represent separate controls. Keep the placeholder itself. Do not duplicate labels or units.'
                 if _english_ui(config) else '跨控件条目的占位符代表独立界面元素。保留占位符，不抄入标签，不重复单位。')
@@ -1126,7 +1129,11 @@ def _partial_llm_result(provider, response, entries, key, validate):
                 accepted[identifier] = validate(entry, indexed[identifier], ordinal)
             except TranslationError as error:
                 reason = str(error)
-                if "占位符" in reason:
+                if "地名占位符" in reason:
+                    markers = list(proper_names.mask_plan(entry))
+                    if markers:
+                        reason += " 地名占位符应原样保留且次数一致：" + json.dumps(markers, ensure_ascii=False) + "。"
+                elif "占位符" in reason:
                     expected = Counter(_placeholder_pattern(entry).findall(entry["source"]))
                     reason += " 占位符及出现次数应为 " + json.dumps(expected, ensure_ascii=False) + "。"
                 if "复核状态或内容无效" in reason:
@@ -1287,7 +1294,7 @@ def translate(entries: list[dict], target: str, config: dict, cancel: Event) -> 
     else:
         if mode == "hybrid":
             # Check the second service before spending quota on the first pass.
-            secondary = {name: config[name] for name in ("source_language", "glossary", "prompt", "timeout", "retries")
+            secondary = {name: config[name] for name in ("source_language", "glossary", "prompt", "timeout", "retries", "ui_language")
                          if name in config} | secondary
             secondary.update({name: config[name] for name in ("accept_partial_results", "retry_feedback") if name in config})
             if secondary["provider"] == chatgpt_plan.PROVIDER:

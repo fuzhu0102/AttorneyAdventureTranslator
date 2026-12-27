@@ -110,6 +110,8 @@ function versusDemandLine(titles, kind) {
   return rule.replace('{0}',()=>localized.join(/^zh(?:-|$)/i.test(localization.targetLocale || '')?'、':', '));
 }
 let versusFolded;
+let versusChargeLabels;
+let versusCourtLabels;
 function versusExact(value) {
   if (exact.has(value)) return exact.get(value);
   if (!versusFolded) {
@@ -121,6 +123,20 @@ function versusExact(value) {
     }
   }
   return versusFolded.get(value.toLowerCase()) ?? undefined;
+}
+function versusChargeLabelList() {
+  if (!versusChargeLabels) {
+    versusChargeLabels = [...exact.keys()].filter(s => s.length >= 3 && !/[\r\n]/.test(s));
+  }
+  return versusChargeLabels;
+}
+function versusCourtLabelList() {
+  if (!versusCourtLabels) {
+    versusCourtLabels = [...exact.keys()]
+      .filter(s => /\b(?:Court|Tribunal)\b/i.test(s))
+      .sort((a, b) => b.length - a.length);
+  }
+  return versusCourtLabels;
 }
 function versusList(value, separator) {
   const whole = versusExact(value);
@@ -147,7 +163,7 @@ function versusCharges(value) {
   if (direct !== undefined) return direct;
   // Only split at boundaries between fully known source labels. A label can
   // itself contain "and"; the longest complete label is tried first.
-  const labels = [...exact.keys()].filter(s => s.length >= 3 && !/[\r\n]/.test(s));
+  const labels = versusChargeLabelList();
   function parse(rest, depth) {
     if (depth > 10) return;
     const choices = labels.filter(s => rest.startsWith(s) && (rest.length === s.length || rest.startsWith(' and ', s.length)))
@@ -181,8 +197,7 @@ function versusStatement(value) {
   const core = versusRules.get('The State charges {0} with {1} in {2}. The defendant has entered a plea of not guilty and the matter is set for trial.');
   const reliance = versusRules.get('The State relies principally on {0}.');
   if (!core && !reliance) return value;
-  const courts = [...exact.keys()].filter(s => /\b(?:Court|Tribunal)\b/i.test(s) && match[2].endsWith(' in ' + s))
-                                   .sort((a, b) => b.length - a.length);
+  const courts = versusCourtLabelList().filter(s => match[2].endsWith(' in ' + s));
   if (!courts.length) return value;
   const courtSource = courts[0];
   const personAndCharges = match[2].slice(0, -(' in '.length + courtSource.length));

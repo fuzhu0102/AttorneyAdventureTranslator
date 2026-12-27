@@ -930,6 +930,195 @@ class BackendTests(unittest.TestCase):
         }))
         self.assertEqual([len(batch) for batch, _ in batches], [1, 1, 1])
 
+    def test_review_segment_splits_over_budget_with_context_per_part(self):
+        pending = [{"id": f"id{index}", "key": f"key{index}", "source": "s" * 5000,
+                    "context": "Court", "translation": "t" * 5000} for index in range(3)]
+        seen = []
+
+        def batch_context(scan, group, depth):
+            seen.append([entry["id"] for entry in group])
+            return [{"id": entry["id"], "before": [], "after": []} for entry in group]
+
+        with patch.object(backend.game, "batch_context", batch_context, create=True):
+            batches = list(backend._review_batches(None, pending, {
+                "review_scope": "segment", "review_context_depth": 4,
+            }))
+        self.assertEqual(
+            [([entry["id"] for entry in batch], [window["id"] for window in settings["batch_context"]])
+             for batch, settings in batches],
+            [(["id0", "id1"], ["id0", "id1"]), (["id2"], ["id2"])],
+        )
+        self.assertEqual(seen, [["id0", "id1"], ["id2"]])
+
+    def test_all_rejected_batches_trip_streak_breaker(self):
+        self.entries[:] = [
+            {"id": str(index), "key": f"ui.{index}", "source": f"Text {index}", "context": "Court", "placeholders": []}
+            for index in range(5)
+        ]
+        project = self.project()
+        calls = []
+
+        def translate(batch, target, config, stop):
+            key = batch[0]["id"]
+            calls.append(key)
+            return SimpleNamespace(accepted={}, rejected={key: "格式不正确"})
+
+        with patch.object(backend.engine, "translate", translate):
+            summary = project.translate({"batch_size": 1}, True, Event(), lambda *_: None)
+        self.assertEqual(calls, ["0"] * 3 + ["1"] * 3 + ["2"] * 3)
+        self.assertIn("已保存 0/5", summary)
+        self.assertEqual(self.project().unfinished_ids, {"0", "1", "2", "3", "4"})
+
+    def test_saved_partial_batch_resets_failure_streak(self):
+        self.entries[:] = [
+            {"id": str(index), "key": f"ui.{index}", "source": f"Text {index}", "context": "Court", "placeholders": []}
+            for index in range(5)
+        ]
+        project = self.project()
+        calls = []
+
+        def translate(batch, target, config, stop):
+            key = batch[0]["id"]
+            calls.append(key)
+            if key == "2":
+                return SimpleNamespace(accepted={"2": "文本 2"}, rejected={})
+            return SimpleNamespace(accepted={}, rejected={key: "格式不正确"})
+
+        with patch.object(backend.engine, "translate", translate):
+            summary = project.translate({"batch_size": 1}, True, Event(), lambda *_: None)
+        self.assertEqual(calls, ["0"] * 3 + ["1"] * 3 + ["2"] + ["3"] * 3 + ["4"] * 3)
+        self.assertIn("已保存 1/5", summary)
+        self.assertEqual(self.project().by_id["2"]["translation"], "文本 2")
+
+    def test_batch_forget_clears_pending_and_unfinished_ids_from_payload(self):
+        project = self.project()
+        payload = json.dumps({
+            "c1": [{"id": "a", "source": "Evidence {0}", "translation": ""},
+                   {"id": "x", "source": "Unknown", "translation": ""}],
+        })
+        with project._database() as db:
+            db.execute("INSERT INTO batch_jobs VALUES (?,?,?,?,?,?)",
+                       (*project._review_key, "addr", "Custom", "batch-1", payload))
+            db.executemany("INSERT INTO pending VALUES (?,?,?)",
+                           ((*project._review_key, key) for key in ("a", "b")))
+        project.unfinished_ids.update({"a", "b"})
+        project.batch_forget()
+        with project._database() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM batch_jobs").fetchone())
+            self.assertEqual([row[0] for row in db.execute("SELECT id FROM pending")], ["b"])
+        self.assertEqual(project.unfinished_ids, {"b"})
+
+    def test_batch_forget_tolerates_corrupt_payload(self):
+        project = self.project()
+        with project._database() as db:
+            db.execute("INSERT INTO batch_jobs VALUES (?,?,?,?,?,?)",
+                       (*project._review_key, "addr", "Custom", "batch-1", "{broken"))
+            db.execute("INSERT INTO pending VALUES (?,?,?)", (*project._review_key, "a"))
+        project.unfinished_ids.add("a")
+        project.batch_forget()
+        with project._database() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM batch_jobs").fetchone())
+            self.assertEqual(db.execute("SELECT id FROM pending").fetchall(), [("a",)])
+        self.assertEqual(project.unfinished_ids, {"a"})
+
+    def test_save_ui_language_preserves_disk_data_and_credentials(self):
+        config = {
+            "ui_language": "zh-CN",
+            "profiles": {"A": {"provider": "OpenAI", "remember": True, "protected_key": "top-secret"}},
+            "prompt_profiles": {"P": {"prompt": "翻译草稿", "review_prompt": "复核", "glossary": "FTA = 未出庭"}},
+            "provider_options": {"DeepSeek": {"protected_key": "nested-secret"}},
+        }
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        backend.save_ui_language("en")
+        saved = json.loads((self.data / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, {**config, "ui_language": "en"})
+
+        (self.data / "config.json").unlink()
+        backend.save_ui_language("zh-CN")
+        self.assertEqual(json.loads((self.data / "config.json").read_text(encoding="utf-8")),
+                         {"ui_language": "zh-CN"})
+        with patch.object(backend, "_write_json", side_effect=PermissionError):
+            with self.assertRaisesRegex(OSError, "有写入权限的文件夹"):
+                backend.save_ui_language("en")
+
+    def test_save_ui_language_keeps_disk_file_when_config_cannot_be_read(self):
+        config = {
+            "ui_language": "zh-CN",
+            "profiles": {"A": {"provider": "OpenAI", "remember": True, "protected_key": "top-secret"}},
+        }
+        path = self.data / "config.json"
+        self.data.mkdir(parents=True, exist_ok=True)
+        original = json.dumps(config, ensure_ascii=False)
+        path.write_text(original, encoding="utf-8")
+        with patch.object(backend.Path, "read_text", side_effect=PermissionError("read denied")):
+            with self.assertRaises(OSError):
+                backend.save_ui_language("en")
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        for broken in ("{not json", "[]"):
+            with self.subTest(broken=broken):
+                path.write_text(broken, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    backend.save_ui_language("en")
+                self.assertEqual(path.read_text(encoding="utf-8"), broken)
+
+    def test_detect_game_does_not_probe_hardcoded_developer_path(self):
+        probed = []
+
+        def is_file(path):
+            probed.append(path)
+            return False
+
+        with patch.dict(backend.os.environ, {
+                    "ProgramFiles(x86)": str(self.workspace / "missing-x86"),
+                    "ProgramFiles": str(self.workspace / "missing"),
+                }), \
+                patch.object(backend.winreg, "OpenKey", side_effect=OSError), \
+                patch.object(backend.Path, "is_file", is_file):
+            self.assertEqual(backend.detect_game(), "")
+        hardcoded = Path("E:/steam").resolve()
+        self.assertFalse(any(path.resolve().is_relative_to(hardcoded) for path in probed))
+
+    def test_migrate_originals_distinguishes_read_and_write_permission_errors(self):
+        old = self.workspace / "migration-read" / "old"
+        game_folder = old / ("a" * 20)
+        version = game_folder / ("b" * 64)
+        archive = version / "resources" / "app.asar"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"original archive")
+        new = self.workspace / "migration-read" / "new"
+        real_open = Path.open
+
+        class DeniedReader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, *args):
+                raise PermissionError("read denied")
+
+        def read_denied(path, mode="r", *args, **kwargs):
+            if mode == "rb" and path == archive:
+                return DeniedReader()
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(backend.Path, "open", read_denied):
+            with self.assertRaises(PermissionError) as raised:
+                backend._migrate_originals(old, new)
+        self.assertEqual(str(raised.exception), "read denied")
+
+        def write_denied(path, mode="r", *args, **kwargs):
+            if mode == "wb":
+                raise PermissionError("write denied")
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(backend.Path, "open", write_denied):
+            with self.assertRaises(OSError) as raised:
+                backend._migrate_originals(old, self.workspace / "migration-write" / "new")
+        self.assertEqual(str(raised.exception), backend._WRITABLE_FOLDER)
+
     def test_release_packages_notices_and_cleanup_stay_aligned(self):
         root = SRC.parent
         spec = importlib.util.spec_from_file_location("prepare_release_under_test", root / "prepare_release.py")

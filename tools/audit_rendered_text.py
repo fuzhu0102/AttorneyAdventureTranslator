@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -120,32 +120,30 @@ def baseline_module(source, original, database, target):
 
 def make_module(original, database, target):
     scan = game.scan(str(original))
-    with sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True) as source:
-        memory = sqlite3.connect(':memory:')
+    with closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True)) as source, \
+            closing(sqlite3.connect(':memory:')) as memory:
         source.backup(memory)
-    project = object.__new__(backend.Project)
-    project.scan = scan
-    project.target = target
-    project.entries = [dict(e, translation='', locked=False, previous='') for e in scan.entries]
-    project.by_id = {e['id']: e for e in project.entries}
-    @contextmanager
-    def database_in_memory():
-        with memory:
-            yield memory
-    project._database = database_in_memory
-    runtime_store.restore(project)
-    for ident, source, translation, locked in memory.execute('select id,source,translation,locked from memory where lang=?', (target,)):
-        entry = project.by_id.get(ident)
-        if entry and entry['source'] == source:
-            entry.update(translation=translation, locked=bool(locked))
-    prepared = game._prepare_translations(scan, {e['id']: e['translation'] for e in project.entries if e['translation']})
-    module = game._localization(VENDOR, prepared, target=target, catalog=scan._charge_catalog,
-        plural_suffixes=scan._plural_suffixes, inline_skeletons=scan._inline_skeletons,
-        static_inline_texts=scan._static_inline_texts, dynamic_candidates=scan._dynamic_candidates,
-        dynamic_sources=scan._dynamic_sources, event_candidates=scan._event_candidates,
-        career_local_candidates=scan._career_local_candidates)
-    memory.close()
-    return module
+        project = object.__new__(backend.Project)
+        project.scan = scan
+        project.target = target
+        project.entries = [dict(e, translation='', locked=False, previous='') for e in scan.entries]
+        project.by_id = {e['id']: e for e in project.entries}
+        @contextmanager
+        def database_in_memory():
+            with memory:
+                yield memory
+        project._database = database_in_memory
+        runtime_store.restore(project)
+        for ident, source_text, translation, locked in memory.execute('select id,source,translation,locked from memory where lang=?', (target,)):
+            entry = project.by_id.get(ident)
+            if entry and entry['source'] == source_text:
+                entry.update(translation=translation, locked=bool(locked))
+        prepared = game._prepare_translations(scan, {e['id']: e['translation'] for e in project.entries if e['translation']})
+        return game._localization(VENDOR, prepared, target=target, catalog=scan._charge_catalog,
+            plural_suffixes=scan._plural_suffixes, inline_skeletons=scan._inline_skeletons,
+            static_inline_texts=scan._static_inline_texts, dynamic_candidates=scan._dynamic_candidates,
+            dynamic_sources=scan._dynamic_sources, event_candidates=scan._event_candidates,
+            career_local_candidates=scan._career_local_candidates, entries=project.entries)
 
 
 def audit(original, database, log, target='zh-CN', *, before_source=None,

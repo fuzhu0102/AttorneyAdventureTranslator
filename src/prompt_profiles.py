@@ -3,6 +3,8 @@ from copy import deepcopy
 
 import engine
 import messages
+import prompt_legacy_v013
+import prompt_legacy_v015
 import prompt_legacy_v017
 import prompt_legacy_v018b1
 import prompt_legacy_v018b3
@@ -10,6 +12,24 @@ import prompt_legacy_v018b7
 import prompt_legacy_v018b20
 
 _KEYS = ('prompt', 'review_prompt', 'glossary')
+REVIEW_PROMPT_BUILTINS = (
+    engine.LEGACY_DEFAULT_REVIEW_PROMPT,
+    messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN,
+    engine.V016_REVIEW_PROMPT,
+    messages.V016_REVIEW_PROMPT_EN,
+    prompt_legacy_v017.DEFAULT_REVIEW_PROMPT,
+    prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN,
+    prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT,
+    prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT_EN,
+    prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT,
+    prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT_EN,
+    prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT,
+    prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT_EN,
+    prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT,
+    prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT_EN,
+    prompt_legacy_v015.DEFAULT_REVIEW_PROMPT,
+    prompt_legacy_v015.DEFAULT_REVIEW_PROMPT_EN,
+)
 _PRESET_SUFFIXES = (
     ('', ''),
     ('\n庭审用语要准确，证词与反驳要清晰。保留人物之间的语气差异及对白节奏。',
@@ -34,7 +54,8 @@ def normalize(value):
     value = value if isinstance(value, dict) else {}
     prompt = _text(value.get('prompt'), engine.DEFAULT_PROMPT)
     for zh, en in _PRESET_SUFFIXES:
-        builtin = (engine.V016_PROMPT + zh, messages.V016_PROMPT_EN + en,
+        builtin = (prompt_legacy_v013.DEFAULT_PROMPT + zh, prompt_legacy_v013.DEFAULT_PROMPT_EN + en,
+                   engine.V016_PROMPT + zh, messages.V016_PROMPT_EN + en,
                    prompt_legacy_v017.DEFAULT_PROMPT + zh, prompt_legacy_v017.DEFAULT_PROMPT_EN + en,
                    prompt_legacy_v018b1.DEFAULT_PROMPT + zh, prompt_legacy_v018b1.DEFAULT_PROMPT_EN + en,
                    prompt_legacy_v018b3.DEFAULT_PROMPT + zh, prompt_legacy_v018b3.DEFAULT_PROMPT_EN + en,
@@ -45,14 +66,7 @@ def normalize(value):
             prompt = engine.DEFAULT_PROMPT + zh
             break
     review = _text(value.get('review_prompt'), engine.DEFAULT_REVIEW_PROMPT)
-    if review in (engine.V016_REVIEW_PROMPT,
-                                   messages.V016_REVIEW_PROMPT_EN, engine.LEGACY_DEFAULT_REVIEW_PROMPT,
-                                   messages.LEGACY_DEFAULT_REVIEW_PROMPT_EN, messages.DEFAULT_REVIEW_PROMPT_EN,
-                                   prompt_legacy_v017.DEFAULT_REVIEW_PROMPT, prompt_legacy_v017.DEFAULT_REVIEW_PROMPT_EN,
-                                   prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b1.DEFAULT_REVIEW_PROMPT_EN,
-                                   prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b3.DEFAULT_REVIEW_PROMPT_EN,
-                                   prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b7.DEFAULT_REVIEW_PROMPT_EN,
-                                   prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT, prompt_legacy_v018b20.DEFAULT_REVIEW_PROMPT_EN):
+    if review in REVIEW_PROMPT_BUILTINS or review == messages.DEFAULT_REVIEW_PROMPT_EN:
         review = engine.DEFAULT_REVIEW_PROMPT
     return {'prompt': prompt, 'review_prompt': review, 'glossary': _text(value.get('glossary'))}
 

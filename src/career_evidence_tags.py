@@ -1,8 +1,139 @@
 """Static evidence tags proven to be displayed by ExhibitArtView."""
 import re
+from functools import lru_cache
+
+from tree_sitter import Language, Parser
+import tree_sitter_javascript
 
 KEY = 'renderer/career/visible evidence tag'
 TYPE_KEY = 'renderer/career/visible evidence type'
+
+
+@lru_cache(maxsize=1)
+def _language():
+    return Language(tree_sitter_javascript.language())
+
+
+def _parser():
+    return Parser(_language())
+
+
+def _walk(node):
+    todo = [node]
+    while todo:
+        current = todo.pop()
+        yield current
+        todo.extend(reversed(current.named_children))
+
+
+def _raw(data, node):
+    return data[node.start_byte:node.end_byte]
+
+
+def _string_value(data, node):
+    if node is None or node.type != 'string':
+        return None
+    raw = _raw(data, node)
+    if len(raw) < 2 or raw[:1] not in (b'"', b"'") or raw[-1:] != raw[:1]:
+        return None
+    if b'\\' in raw[1:-1]:
+        return None
+    return raw[1:-1]
+
+
+def _jsx_div_object(data, obj):
+    arguments = obj.parent
+    if arguments is None or arguments.type != 'arguments':
+        return None
+    call = arguments.parent
+    if call is None or call.type != 'call_expression':
+        return None
+    function = call.child_by_field_name('function')
+    if function is None or function.type != 'member_expression':
+        return None
+    prop = function.child_by_field_name('property')
+    if prop is None or _raw(data, prop) != b'jsx':
+        return None
+    args = call.child_by_field_name('arguments')
+    if args is None or len(args.named_children) != 2:
+        return None
+    if _string_value(data, args.named_children[0]) != b'div' or args.named_children[1].id != obj.id:
+        return None
+    return call
+
+
+def _object_pairs(data, obj):
+    pairs = {}
+    for pair in obj.named_children:
+        if pair.type != 'pair':
+            continue
+        key, value = pair.child_by_field_name('key'), pair.child_by_field_name('value')
+        if key is None or value is None:
+            continue
+        pairs[_raw(data, key)] = value
+    return pairs
+
+
+def _brady_sites(root, data):
+    type_sites = []
+    category_sites = []
+    for node in _walk(root):
+        if node.type != 'object':
+            continue
+        pairs = _object_pairs(data, node)
+        if b'className' in pairs and b'children' in pairs:
+            class_value = pairs[b'className']
+            child_value = pairs[b'children']
+            if _string_value(data, class_value) == b'text-xs uppercase tracking-wider text-slate-500 mt-0.5':
+                if child_value.type == 'member_expression':
+                    owner = child_value.child_by_field_name('object')
+                    prop = child_value.child_by_field_name('property')
+                    call = _jsx_div_object(data, node)
+                    if owner is not None and owner.type == 'identifier' and prop is not None and \
+                            _raw(data, prop) == b'type' and call is not None:
+                        parent = call.parent
+                        if parent is not None and parent.type == 'binary_expression':
+                            op = parent.child_by_field_name('operator')
+                            left = parent.child_by_field_name('left')
+                            if op is not None and _raw(data, op) == b'&&' and left is not None and \
+                                    left.type == 'member_expression':
+                                guard_obj = left.child_by_field_name('object')
+                                guard_prop = left.child_by_field_name('property')
+                                if guard_obj is not None and guard_obj.type == 'identifier' and \
+                                        _raw(data, guard_obj) == _raw(data, owner) and \
+                                        guard_prop is not None and _raw(data, guard_prop) == b'type':
+                                    type_sites.append(child_value)
+                continue
+            if class_value.type == 'template_string' and child_value.type == 'member_expression':
+                parts = class_value.named_children
+                if len(parts) != 2 or parts[0].type != 'string_fragment' or \
+                        _raw(data, parts[0]) != b'text-xs font-bold uppercase tracking-wide ' or \
+                        parts[1].type != 'template_substitution' or len(parts[1].named_children) != 1:
+                    continue
+                expression = parts[1].named_children[0]
+                if expression.type != 'call_expression':
+                    continue
+                expr_args = expression.child_by_field_name('arguments')
+                if expr_args is None or len(expr_args.named_children) != 1:
+                    continue
+                argument = expr_args.named_children[0]
+                if argument.type != 'member_expression':
+                    continue
+                owner = child_value.child_by_field_name('object')
+                prop = child_value.child_by_field_name('property')
+                arg_owner = argument.child_by_field_name('object')
+                arg_prop = argument.child_by_field_name('property')
+                if owner is None or owner.type != 'identifier' or prop is None or \
+                        _raw(data, prop) != b'category' or arg_owner is None or \
+                        arg_owner.type != 'identifier' or arg_prop is None or \
+                        _raw(data, arg_prop) != b'category' or \
+                        _raw(data, arg_owner) != _raw(data, owner):
+                    continue
+                if _jsx_div_object(data, node) is not None:
+                    category_sites.append(child_value)
+    if len(type_sites) != 1 or len(category_sites) != 1:
+        return None
+    return type_sites[0], category_sites[0]
 
 _TYPE_FORMAT = rb'([\w$]+)=([\w$]+)=>\2\.replace\(/_/g,["\'] ["\']\)\.toLowerCase\(\)\.replace\(/\\b\\w/g,([\w$]+)=>\3\.toUpperCase\(\)\)'
 _TYPE_CARD = rb'className:["\']evidence-card__type["\'],children:([\w$]+)\(([\w$]+)\.type\)'
@@ -72,7 +203,7 @@ def candidates(screen, root, data, walk, name, literal):
         if not lookup:
             continue
         produced = re.search(rb'title:(?P<item>[\w$]+)\.title,description:(?P=item)\.describe\([^)]{0,200}\),tags:\[\.\.\.(?P=item)\.tags\],quality:[^,}]{1,100},source:["\']police["\'],discovered:[^,}]+,hidden:', raw)
-        if not produced or not re.search(rb'\.\.\.'+re.escape(lookup.group('core'))+rb'\b',raw):
+        if not produced or not re.search(rb'\.\.\.'+re.escape(lookup.group('core'))+rb'(?![\w$])',raw):
             continue
         if not re.search(rb'(?<![\w$])'+re.escape(lookup.group('extra'))+rb'(?![\w$])',raw[lookup.end():]):
             continue
@@ -191,18 +322,29 @@ def brady_aliases(translated):
             result.append((value, next(iter(choices))))
     return result
 
-_BRADY_SITE = re.compile(rb'(p\?\.type&&[\w$]+\.jsx\(["\']div["\'],\{className:["\']text-xs uppercase tracking-wider text-slate-500 mt-0\.5["\'],children:)(p\.type)(\}\)\]\}\),[\w$]+\.jsx\(["\']div["\'],\{className:`text-xs font-bold uppercase tracking-wide \$\{[\w$]+\(o\.category\)\}`,children:)(o\.category)(\}\))')
-
 def patch_brady(data):
     # Anchor to the panel and its button table, and require a single exact site.
     if b'brady-ledger-panel' not in data: return data
     if any((b'value:"' + key.encode() + b'",label:"' + label.encode() + b'"') not in data
            for key, label in BRADY_LABELS.items()): return data
-    matches = list(_BRADY_SITE.finditer(data))
-    if len(matches) != 1: return data
-    m = matches[0]
-    return (data[:m.start()] + m.group(1) + b'__aatBradyType(' + m.group(2) + b')' + m.group(3)
-            + b'__aatBradyCategory(' + m.group(4) + b')' + m.group(5) + data[m.end():])
+    parser = _parser()
+    tree = parser.parse(data)
+    sites = _brady_sites(tree.root_node, data)
+    if sites is None:
+        return data
+    type_child, category_child = sites
+    edits = [
+        (type_child.start_byte, type_child.end_byte,
+         b'__aatBradyType(' + _raw(data, type_child) + b')'),
+        (category_child.start_byte, category_child.end_byte,
+         b'__aatBradyCategory(' + _raw(data, category_child) + b')'),
+    ]
+    result = data
+    for start, end, replacement in sorted(edits, reverse=True):
+        result = result[:start] + replacement + result[end:]
+    if not tree.root_node.has_error and parser.parse(result).root_node.has_error:
+        return data
+    return result
 
 _SITE = re.compile(rb'(\.tags\?\.map\(([\w$]+)=>[\w$]+\.jsx\(["\']span["\'],\{[^{}]{0,600}?children:)(\2)(\})')
 

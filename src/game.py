@@ -561,7 +561,7 @@ def _text_sequences(node: Node, data: bytes, aliases: set[str], *, observe=None)
 
 
 def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_signatures=None, late_candidates=None,
-                       *, root=None, observe=None) -> list[tuple[int, int, str]]:
+                       *, root=None, observe=None, jsx=None, dynamic_dest=None, event_dest=None) -> list[tuple[int, int, str]]:
     if root is None:
         root = _parse(data, path).root_node
     if suffix_signatures is not None:
@@ -570,7 +570,10 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
                 suffix_signatures[source] = None
             else:
                 suffix_signatures.setdefault(source, slots)
-    aliases, imports = _jsx_imports(root, data)
+    if jsx is not None:
+        aliases, imports = jsx
+    else:
+        aliases, imports = _jsx_imports(root, data)
     screen = _CHUNK.sub("", path.rsplit("/", 1)[-1])
     if screen == "index":
         screen = "Main game"
@@ -1079,10 +1082,39 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
     for source in evidence_task_titles.candidates(screen, root, data, _walk, _name, _literal):
         _record(dest, source, 'CaseWorkspaceView • evidence task title',
                 'renderer/CaseWorkspaceView/evidence short title', (), 2, preserve_existing=True)
+    class SharedCollectorDest:
+        def __init__(self, target, affected):
+            self.target = target
+            self.affected = affected
+        def __contains__(self, key):
+            return key in self.target
+        def __getitem__(self, key):
+            return self.target[key]
+        def get(self, key, default=None):
+            return self.target.get(key, default)
+        def __setitem__(self, key, value):
+            self.target[key] = value
+            self.affected[key] = None
+    def collect_shared(collector, target, apply_types):
+        if target is None:
+            collector(dest)
+            return
+        affected = {}
+        collector(SharedCollectorDest(target, affected))
+        for pair in affected:
+            item = target[pair]
+            previous = dest.get(pair)
+            if previous is None:
+                dest[pair] = item
+            else:
+                merged = replace(previous, modes=previous.modes | item.modes)
+                if apply_types:
+                    merged = replace(merged, variable_types=item.variable_types)
+                dest[pair] = merged
     import venue_intro
-    venue_intro.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, dest)
+    collect_shared(lambda target: venue_intro.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, target), dynamic_dest, True)
     import argument_templates
-    argument_templates.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, dest)
+    collect_shared(lambda target: argument_templates.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, target), dynamic_dest, True)
     import calendar_accessibility
     calendar_accessibility.collect(screen, data, _record, dest)
     import planner_display
@@ -1090,7 +1122,10 @@ def _script_candidates(data: bytes, path: str, dest: dict, groups: dict, suffix_
     import court_speech
     court_speech.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _record, dest)
     import event_texts
-    event_texts.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _scope, _record, dest)
+    if event_dest is None:
+        event_texts.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _scope, _record, dest)
+    else:
+        collect_shared(lambda target: event_texts.collect(screen, root, data, _walk, _name, _literal, _decode_segment, _scope, _record, target, observe=observe), event_dest, False)
     import witness_explanations
     witness_explanations.collect(screen, root, data, _walk, _name, _literal, _record, dest)
     import versus_display
@@ -1333,16 +1368,21 @@ def scan(folder: str) -> Scan:
             version = str(metadata["version"])
             charge_import = None
             index_files = [n for n in archive.files if re.fullmatch(r'release/build/assets/index-[\w-]+\.js', n)]
+            index_name = index_data = index_root = None
             if len(index_files) == 1:
-                index_data = archive.read(file, index_files[0])
-                index_root = _parse(index_data, index_files[0]).root_node
+                index_name = index_files[0]
+                index_data = archive.read(file, index_name)
+                index_root = _parse(index_data, index_name).root_node
                 exports = slot_semantics.charge_formatter_export(index_root, index_data, _walk, _name, _literal)
                 if exports:
-                    charge_import = (index_files[0].rsplit('/', 1)[-1], exports)
+                    charge_import = (index_name.rsplit('/', 1)[-1], exports)
             for name in sorted(archive.files):
                 if name.startswith(f"{_ASSETS}/") and name.endswith(".js") and not _VENDOR.match(name.rsplit("/", 1)[-1]):
-                    script = archive.read(file, name)
-                    inline_root = _parse(script, name).root_node
+                    if name == index_name:
+                        script, inline_root = index_data, index_root
+                    else:
+                        script = archive.read(file, name)
+                        inline_root = _parse(script, name).root_node
                     if 'MasterDocumentViewer-' in name:
                         docket_scripts.append((name, script))
                     screen = _CHUNK.sub('', name.rsplit('/', 1)[-1])
@@ -1350,9 +1390,10 @@ def scan(folder: str) -> Scan:
                         screen = 'Main game'
                     observe = slot_semantics.collect(screen, inline_root, script, _walk, _name,
                                                      _literal, _decode_segment, slot_evidence, charge_import)
+                    aliases, script_imports = _jsx_imports(inline_root, script)
                     found = _script_candidates(script, name, candidates, groups, suffix_signatures, late_candidates,
-                                               root=inline_root, observe=observe)
-                    aliases, _ = _jsx_imports(inline_root, script)
+                                               root=inline_root, observe=observe, jsx=(aliases, script_imports),
+                                               dynamic_dest=dynamic_candidates, event_dest=event_candidates)
                     import context_recovery
                     context_hints.update(context_recovery.collect(name, inline_root, script, aliases, groups,
                                                                   _walk, _name, _literal, _jsx_parts))
@@ -1374,8 +1415,7 @@ def scan(folder: str) -> Scan:
                     career_warnings.collect(screen, inline_root, script, _walk, _name, _literal, career_warnings_state)
                     import career_local_sources
                     career_local_sources.collect(screen, inline_root, script, _walk, _name, _literal, _scope, _record, career_local_candidates)
-                    import venue_intro, argument_templates, event_texts, dynamic_sources as source_domains
-                    event_texts.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _scope, _record, event_candidates, observe=observe)
+                    import dynamic_sources as source_domains
                     import career_display
                     career_display.collect(screen, script, _record, career_display_candidates)
                     if screen in ('Main game', 'CaseWorkspaceView', 'TrialView'):
@@ -1428,8 +1468,6 @@ def scan(folder: str) -> Scan:
                         calendar_accessibility.planner_labels(screen, inline_root, script, _walk, _name, _literal))
                     if domain:
                         dynamic_sources.setdefault('planner_action', set()).update(domain)
-                    venue_intro.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _record, dynamic_candidates)
-                    argument_templates.collect(screen, inline_root, script, _walk, _name, _literal, _decode_segment, _record, dynamic_candidates)
                     for field, node in visible_lookup.candidates(inline_root, script, _walk, _name, _literal, _scope, _jsx_parts, aliases):
                         value = _literal(node, script)
                         if value is not None:
@@ -1441,9 +1479,9 @@ def scan(folder: str) -> Scan:
                     inline_skeletons.update(static)
                     deferred_inline.update(deferred)
                     if b'defense_counsel:' in script and b'pd_attorney_sallis:' in script:
-                        role_groups.extend(live_roles.extract(_parse(script, name).root_node, script, _walk, _name, _literal))
+                        role_groups.extend(live_roles.extract(inline_root, script, _walk, _name, _literal))
                     if b'possession_controlled_substance' in script and b'altNames' in script:
-                        table = charge_patch.catalog(_parse(script, name).root_node, script, _walk, _name, _literal)
+                        table = charge_patch.catalog(inline_root, script, _walk, _name, _literal)
                         if table:
                             if charge_catalog or catalog_ambiguous:
                                 charge_catalog, catalog_ambiguous = [], True
@@ -2177,28 +2215,30 @@ function renderProps(type, props) {
   const tag = typeof type === "string" ? type : type?.[motion];
   if (props['data-aat-versus-examiner'] && typeof versusExaminerProps === 'function')
     return versusExaminerProps(tag, props);
+  let candidate = props;
+  if (typeof tag === "string" || type === fragment) {
+    for (const attr of attrs) {
+      if ((attr === 'aria-label' || attr === 'title') && props['data-aat-status-music']) continue;
+      const original = props[attr];
+      const calendarKind = attr === 'aria-label' && tag === 'div' && props.role === 'gridcell' && /(?:^|\s)practice-calendar__day(?:\s|$)/.test(props.className || '') ? 'month'
+        : attr === 'aria-label' && tag === 'div' && props.role === 'listitem' && /(?:^|\s)flex(?:\s|$)/.test(props.className || '') ? 'week' : null;
+      const calendarResult = calendarKind ? calendarLabel(original, calendarKind) : original;
+      const calendarRecognized = calendarKind && typeof original === 'string' && /^(?:Day \d{1,2}|(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday) \d{1,2})(?:, today)?, (?:nothing scheduled|\d{1,6} on the calendar)$/.test(original);
+      const blocked = attr === 'title' && typeof appearanceBlocked === 'function' ? appearanceBlocked(original, tag, props) : undefined;
+      const report = attr === 'aria-label' && !excluded.has(tag) && !props.contentEditable && !exact.has(original) && typeof reportDisplay === 'function' ? reportDisplay(original, tag, props) : undefined;
+      const character = typeof characterAccessibility === 'function' ? characterAccessibility(tag, props, attr, original) : undefined;
+      const translated = calendarRecognized ? calendarResult : (character ?? blocked ?? report ?? localize(original));
+      if (translated !== original) candidate = {...candidate, [attr]: translated};
+    }
+  }
   const componentId = props['data-testid'];
   if ((componentId === 'financial-tab-trust' || componentId === 'intake-decline-assignment-btn'
        || (typeof componentId === 'string' && componentId.startsWith('case-need-action-'))) && !props.contentEditable
       && typeof scopedMeaning === 'function') {
     const label = scopedMeaning(tag, props);
-    if (label !== undefined) return {...props, children: label};
+    if (label !== undefined) return {...candidate, children: label};
   }
   if (typeof tag !== "string" && type !== fragment) return props;
-  let candidate = props;
-  for (const attr of attrs) {
-    if ((attr === 'aria-label' || attr === 'title') && props['data-aat-status-music']) continue;
-    const original = props[attr];
-    const calendarKind = attr === 'aria-label' && tag === 'div' && props.role === 'gridcell' && /(?:^|\s)practice-calendar__day(?:\s|$)/.test(props.className || '') ? 'month'
-      : attr === 'aria-label' && tag === 'div' && props.role === 'listitem' && /(?:^|\s)flex(?:\s|$)/.test(props.className || '') ? 'week' : null;
-    const calendarResult = calendarKind ? calendarLabel(original, calendarKind) : original;
-    const calendarRecognized = calendarKind && typeof original === 'string' && /^(?:Day \d{1,2}|(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday) \d{1,2})(?:, today)?, (?:nothing scheduled|\d{1,6} on the calendar)$/.test(original);
-    const blocked = attr === 'title' && typeof appearanceBlocked === 'function' ? appearanceBlocked(original, tag, props) : undefined;
-    const report = attr === 'aria-label' && !excluded.has(tag) && !props.contentEditable && !exact.has(original) && typeof reportDisplay === 'function' ? reportDisplay(original, tag, props) : undefined;
-    const character = typeof characterAccessibility === 'function' ? characterAccessibility(tag, props, attr, original) : undefined;
-    const translated = calendarRecognized ? calendarResult : (character ?? blocked ?? report ?? localize(original));
-    if (translated !== original) candidate = {...candidate, [attr]: translated};
-  }
   if (props['data-aat-character-label']) {
     candidate = {...candidate};
     delete candidate['data-aat-character-label'];
@@ -2679,17 +2719,19 @@ def _localization(import_path: str, translated: list[tuple[_Candidate, str]], *,
              for item in observations if item.expanded],
             key=lambda item: -sum(map(len, item[1])))
         body = body.replace('export function localize(value) {', 'function localizeCore(value) {')
+        body = body.replace('return parts[1] + localize(text) + parts[3];', 'return parts[1] + localizeCore(text) + parts[3];', 1)
         body = body.replace('function isText(value) {',
             'export function localize(value) { const result = localizeCore(value); if (captureAllowed) observe(value, result, captureContext); return result; }\nfunction isText(value) {')
         body = body.replace('function renderProps(type, props) {', 'function renderPropsCore(type, props) {')
         body = body.replace('function translated(factory) {', r'''function renderProps(type, props) {
+  const tag = typeof type === "string" ? type : type?.[motion];
   const oldAllowed = captureAllowed, oldContext = captureContext;
-  captureAllowed = !(["input", "textarea", "select", "button", "a"].includes(type) || props?.contentEditable
+  captureAllowed = !(["input", "textarea", "select", "button", "a"].includes(tag) || props?.contentEditable
     || props?.hidden || props?.['aria-hidden'] === true || props?.['aria-hidden'] === 'true'
     || props?.style?.display === 'none' || props?.style?.visibility === 'hidden'
     || /(?:^|\s)(?:hidden|invisible|sr-only)(?:\s|$)/.test(props?.className || '')
     || Object.keys(props || {}).some(k => /^on[A-Z]/.test(k)));
-  captureContext = typeof type === "string" && /^[a-z][a-z0-9-]{0,31}$/i.test(type) ? type : undefined;
+  captureContext = typeof tag === "string" && /^[a-z][a-z0-9-]{0,31}$/i.test(tag) ? tag : undefined;
   try { return renderPropsCore(type, props); } finally { captureAllowed = oldAllowed; captureContext = oldContext; }
 }
 function translated(factory) {''')
@@ -2815,6 +2857,10 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
     destination = Path(output)
     if destination.resolve() == archive.path.resolve() or destination.exists():
         raise ValueError("翻译包的输出位置必须是尚不存在的文件。")
+    if collect_runtime:
+        missing = [name for name in ('electron-main.js', 'preload.js') if name not in archive.files]
+        if missing:
+            raise ValueError("游戏包缺少运行时采集所需的文件：" + "、".join(missing) + "。")
     replacements = {}
     prepared = _prepare_translations(scanned, translations)
     if not prepared:
@@ -2915,14 +2961,17 @@ def build(scanned: Scan, translations: dict[str, str], target: str, output: str,
                 raise ValueError("找不到用于设置游戏界面语言的 HTML 标记。")
             if fonts:
                 html = _add_fonts(html.decode("utf-8"), fonts, html=True).encode("utf-8")
-                for name in archive.files:
-                    if name.startswith(f"{_ASSETS}/") and name.endswith(".css"):
-                        original = archive.read(file, name)
-                        styled = _add_fonts(original.decode("utf-8"), fonts, html=False).encode("utf-8")
-                        if re.search(r'CaseWorkspaceView-[\w-]+\.css$', name) and b'.relationship-network' in original:
-                            styled += b'\n.relationship-network .relationship-node-stats{display:flex;gap:.5rem;flex-wrap:wrap}.relationship-network .relationship-filter-select,.relationship-network .relationship-filter-select option{background-color:#111827;color:#f9fafb}\n'
-                        if styled != original:
-                            replacements[name] = styled
+            for name in archive.files:
+                asset_css = name.startswith(f"{_ASSETS}/") and name.endswith(".css")
+                relationship_css = asset_css and bool(re.search(r'CaseWorkspaceView-[\w-]+\.css$', name))
+                if not ((fonts and asset_css) or relationship_css):
+                    continue
+                original = archive.read(file, name)
+                styled = _add_fonts(original.decode("utf-8"), fonts, html=False).encode("utf-8") if fonts else original
+                if relationship_css and b'.relationship-network' in original:
+                    styled += b'\n.relationship-network .relationship-node-stats{display:flex;gap:.5rem;flex-wrap:wrap}.relationship-network .relationship-filter-select,.relationship-network .relationship-filter-select option{background-color:#111827;color:#f9fafb}\n'
+                if styled != original:
+                    replacements[name] = styled
             replacements[_HTML] = html
             for name, data in tuple(replacements.items()):
                 twin = f"{name}.gz"

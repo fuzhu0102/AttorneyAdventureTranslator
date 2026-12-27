@@ -26,6 +26,16 @@ class EvidenceTagTests(unittest.TestCase):
         self.assertEqual(tags.patch(data+site,'release/build/assets/CaseWorkspaceView-Abcd1234.js'),data+site)
         self.assertEqual(tags.patch(data,'release/build/assets/Other-Abcd1234.js'),data)
 
+    def test_brady_patch_with_renamed_compressed_identifiers(self):
+        table = b','.join(b'{value:"' + k.encode() + b'",label:"' + v.encode() + b'"}' for k,v in tags.BRADY_LABELS.items())
+        source = (b'const labels=[' + table + b'];const panel="brady-ledger-panel";'
+                  b'function view(itemQ,catQ){return itemQ?.type&&e.jsx("div",{className:"text-xs uppercase tracking-wider text-slate-500 mt-0.5",children:itemQ.type}),'
+                  b'e.jsx("div",{className:`text-xs font-bold uppercase tracking-wide ${tl(catQ.category)}`,children:catQ.category})}')
+        out = tags.patch(source, 'release/build/assets/CaseWorkspaceView-Abcd1234.js')
+        self.assertIn(b'children:__aatBradyType(itemQ.type)', out)
+        self.assertIn(b'children:__aatBradyCategory(catQ.category)', out)
+        game._parse(out, 'fixture')
+
     @unittest.skipUnless(shutil.which('node'),'Node required')
     def test_brady_values_use_evidence_and_button_translations_only(self):
         witness=game._Candidate('witness','Career • evidence tag display',tags.KEY,(),2,1)
@@ -59,6 +69,8 @@ assert.equal(localize('impeachment'),'impeachment');''',encoding='utf8')
         self.assertEqual(extract(text), {'witness','statement','digital','video'})
         self.assertEqual(extract(text.replace('tags:[...s.tags]','tags:[...other.tags]')), set())
         self.assertEqual(extract(text.replace('source:"police"','source:"private"')), set())
+        renamed=text.replace('{core:n,extra:i}','{core:n$,extra:i$}').replace('...n,','...n$,').replace('select(t,i)','select(t,i$)')
+        self.assertEqual(extract(renamed), {'witness','statement','digital','video'})
 
     @unittest.skipUnless(shutil.which('node'),'Node required')
     def test_statement_reuses_unique_existing_translation_only_in_tag(self):

@@ -45,6 +45,11 @@ let role=versusSide('prosecution','The State');let a=j.jsxs('div',{children:['I 
   es[2]['locked']=True;self.assertEqual(versus_sides.aliases(es,'zh-CN'),[('defense','辩方')])
   es.append({'source':'DEFENSE','key':versus_sides.KEY,'translation':'被告','locked':False});self.assertEqual(versus_sides.aliases(es,'zh-CN'),[])
   self.assertEqual(versus_sides.aliases([{'source':'DEFENSE','key':versus_sides.KEY,'translation':'辩方'}],'zh-CN'),[])
+  es_tw=[{'source':'DEFENSE','key':versus_sides.KEY,'translation':'辯方','locked':False},{'source':'the State','key':versus_sides.KEY,'translation':'檢方','locked':False}]
+  self.assertEqual(versus_sides.aliases(es_tw,'zh-TW'),[('defense','辯方'),('prosecution','檢方')])
+  self.assertEqual(versus_sides.aliases(es_tw,'zh-Hant'),[('defense','辯方'),('prosecution','檢方')])
+  self.assertEqual(versus_sides.aliases(es_tw,'ja'),[]);self.assertEqual(versus_sides.aliases(es_tw,'fr-FR'),[])
+  self.assertEqual(versus_sides.aliases(es_tw,'zh-Hans'),[('defense','辯方'),('prosecution','檢方')])
  def test_speaker_scope_and_ambiguity(self):
   d=b'const zi={COURT:"var(--color-warning)",DEFENSE:"var(--color-primary)",STATE:"var(--color-danger)",WITNESS:"var(--color-text-secondary)",CLERK:"var(--color-text-muted)"};const x={className:"font-bold",style:{color:zi[a.speaker]},children:[a.speaker,": "]};const other={children:[a.speaker,": "]};'
   p=versus_sides.patch(d,'VersusApp-abcdefgh.js');self.assertIn(b'children:[__aatVersusSpeaker(a.speaker),": "]',p);self.assertIn(b'other={children:[a.speaker,": "]}',p)
@@ -54,6 +59,11 @@ let role=versusSide('prosecution','The State');let a=j.jsxs('div',{children:['I 
   es[-1]['translation']='目击者';self.assertNotIn('WITNESS',dict(versus_sides.speaker_aliases(es,'zh-CN')))
   es[2]['locked']=True;self.assertNotIn('STATE',dict(versus_sides.speaker_aliases(es,'zh-CN')))
   self.assertEqual(versus_sides.speaker_aliases(es,'en'),[])
+  tw=[{'source':source,'key':'x','translation':value,'locked':False} for source,value in [('Court','法庭'),('DEFENSE','辯方'),('PROSECUTION','檢方'),('WITNESS','證人'),('Clerk','書記員')]]
+  for locale in ('zh-TW','zh-HK','zh-Hant','zh-MO'):
+   self.assertEqual(dict(versus_sides.speaker_aliases(tw,locale)),{'COURT':'法庭','DEFENSE':'辯方','STATE':'檢方','WITNESS':'證人','CLERK':'書記員'})
+  for locale in ('ja','fr-FR','en'):
+   self.assertEqual(versus_sides.speaker_aliases(tw,locale),[])
  @unittest.skipUnless(shutil.which('node'),'Node unavailable')
  def test_examiner_localizes_parts_and_removes_marker(self):
   js='const localization={};const localize=x=>({" to ":" 向 ","Ms. Alvarado":"阿尔瓦拉多女士"}[x]??x);'+versus_sides.RENDERER+'''
