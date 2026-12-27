@@ -1,4 +1,4 @@
-# Attorney Adventure 汉化器 v0.1.8.1
+# Attorney Adventure 汉化器 v0.1.9
 
 [English](README.md)
 
@@ -6,14 +6,16 @@
 
 ## 下载与安装
 
-[下载 Windows 汉化器 EXE](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/AttorneyAdventureTranslator-v0.1.8.1.exe) · [下载简中译文包 zh-CN.json](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/zh-CN.json)
+[下载 Windows 汉化器 EXE](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.9/AttorneyAdventureTranslator-v0.1.9.exe) · [下载简中译文包 zh-CN0.7.3(261227).json](https://raw.githubusercontent.com/fuzhu0102/AttorneyAdventureTranslator/v0.1.9/translations/zh-CN0.7.3%28261227%29.json)
 
 1. 下载上面两个文件。将 EXE 放进可写的普通文件夹，双击打开。左下角可切换「简中」和「EN」。
 2. 在「翻译工作台」选择游戏安装目录，译入语言设为「简体中文」，点击「扫描游戏」。找不到目录时，在 Steam 库里右键游戏，选择「管理 → 浏览本地文件」。文件夹也可能叫 `Alien Attorney Adventure`。
-3. 打开「译文库 → 导入译文库…」，选择下载的 `zh-CN.json` 并确认。不要选「导入术语表」。
+3. 打开「译文库 → 导入译文库…」，选择下载的 `zh-CN0.7.3(261227).json` 并确认。不要选「导入术语表」。
 4. 退出游戏，点击「安装到游戏」，再从 Steam 启动。
 
-共享包包含 **14,718 条**简中译文，未经逐条人工校对。它只填补能匹配的空白条目，保留已有译文。游戏版本不同，匹配数可能不同。重复导入时显示 0 条也属正常。
+共享包适用于游戏 **0.7.3**，包含 **14,734 条**简中译文，未经逐条人工校对。相较旧包补充 16 条、更新 24 条。默认只补空缺。想同时更新旧包译文，请在预览中另行确认更新。游戏版本不同，匹配数可能不同。重复导入时显示 0 条也属正常。
+
+文件名标明语言、游戏版本和日期。`zh-CN0.7.3(261227).json` 对应简体中文、游戏 0.7.3 和 2026 年 12 月 27 日。旧文件名仍可导入，旧包保留在仓库的 [translations/zh-CN.json](translations/zh-CN.json)。更新要求游戏版本一致，锁定项和有冲突的改动会跳过。
 
 **导入个人备份会更新匹配的未锁定译文。** 两种导入方式都会保留锁定条目。
 
@@ -60,11 +62,13 @@
 </details>
 
 <details>
-<summary>Batch 异步翻译</summary>
+<summary>Batch 异步调用</summary>
 
-选择 OpenAI API 或支持 Batch 的 Custom 兼容服务，并使用快速或上下文翻译，点击「Batch 异步翻译」可提交未翻译条目。「Batch 重译全部」会处理全部未锁定条目。费用由服务商决定，处理可能需要 24 小时。
+在「服务与设置」选择 OpenAI API 或兼容 OpenAI Files/Batch 协议的 Custom 服务，使用快速或上下文翻译，在模型方案中勾选「Batch 异步调用」，再点击「保存」。Custom 可填写独立的「Batch 专用 API 根地址」，留空沿用普通服务地址。填写其他地址时，同一 API 密钥会发送给该地址。
 
-暂停不会取消服务端任务。重新打开应用并扫描游戏后，点击「查收 Batch 任务」继续收取。有任务时即时翻译和重译会暂时停用，以免重复收费。「忘记本地任务」不会取消云端任务，还会丢失查收关联，重新提交可能重复付费。
+工作台的自动翻译和译文复核各有独立卡片。「开始翻译」、重译和「开始复核」均使用当前模型方案。Batch 复核只保存建议，需在「查看复核建议」中自行决定是否应用。费用由服务商决定，处理可能需要 24 小时。
+
+暂停不会取消服务端任务。重新打开应用并扫描游戏后，点击「查收 Batch 翻译」或「查收 Batch 复核」继续收取。「忘记本地任务」不会取消云端任务，还会丢失查收关联，重新提交可能重复付费。
 
 </details>
 
@@ -88,7 +92,9 @@
 
 ## 设置与译文存在哪里
 
-`config.json` 和 `translation-memory` 文件夹就在 EXE 旁边。后者包含译文、复核建议、已分析的漏译收集记录和恢复游戏用的原版备份。「服务与设置 → 打开数据文件夹」可以打开这个位置。换电脑时可以一并复制两者，并在需要时重新登录或填写密钥。原始漏译日志写入 `%APPDATA%\attorney-adventure\AttorneyAdventureTranslator`；点击「读取并分析记录」后，分析结果与记录副本会保存在便携目录的 `translation-memory/translations.db` 中，便于跨电脑保留。如需在迁移或分享便携目录前清除采集数据，可随时在「漏译收集」页面点击「清空记录…」。
+`config.json` 和 `translation-memory` 文件夹就在 EXE 旁边。后者包含译文、复核建议和已分析的漏译收集记录。「服务与设置 → 打开数据文件夹」可以打开这个位置。换电脑时可以一并复制两者，并在需要时重新登录或填写密钥。原始漏译日志写入 `%APPDATA%\attorney-adventure\AttorneyAdventureTranslator`；点击「读取并分析记录」后，分析结果与记录副本会保存在便携目录的 `translation-memory/translations.db` 中，便于跨电脑保留。如需在迁移或分享便携目录前清除采集数据，可随时在「漏译收集」页面点击「清空记录…」。
+
+原版备份 `app.asar.<原包 SHA-256>.bak` 和安装记录 `AttorneyAdventureTranslator.install.json` 放在游戏的 `resources` 文件夹，与 `app.asar` 并排。请一起保留这两个文件。旧版安装的汉化可能仍需使用 `translation-memory/originals` 中的备份。
 
 升级后旧版自定义提示词和术语表会自动载入提示词方案，需要跨会话保留时请点击「保存」。未修改的内置提示词会更新为新版默认，自定义内容会保留。便携版首次打开时，如果同目录没有数据，程序会尝试接续上一版保存在 Windows 用户目录中的设置和译文。
 

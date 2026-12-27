@@ -6,7 +6,7 @@ import re
 import shutil
 import sys
 
-from src.version import APP_VERSION
+from src.version import APP_BASENAME, APP_VERSION
 
 
 ROOT = Path(__file__).resolve().parent
@@ -32,13 +32,13 @@ def write_version_resource():
     number = windows_version(APP_VERSION)
     (BUILD / "version-info.txt").write_text(f"""VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers={number}, prodvers={number}, mask=0x3f, flags=0x0,
+        filevers={number}, prodvers={number}, mask=0x3f, flags={0x2 if "-beta." in APP_VERSION else 0},
         OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
     kids=[
         StringFileInfo([StringTable('040904B0', [
             StringStruct('FileDescription', 'Attorney Adventure Translator'),
             StringStruct('FileVersion', '{APP_VERSION}'),
-            StringStruct('OriginalFilename', 'AttorneyAdventureTranslator.exe'),
+            StringStruct('OriginalFilename', '{APP_BASENAME}.exe'),
             StringStruct('ProductName', 'Attorney Adventure Translator'),
             StringStruct('ProductVersion', '{APP_VERSION}')
         ])]),

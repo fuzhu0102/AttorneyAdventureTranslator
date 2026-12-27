@@ -37,8 +37,15 @@ jobs:
         run: ./build.ps1
       - name: Verify build output
         run: |
-          $exe = 'release/AttorneyAdventureTranslator.exe'
+          $version = python src/version.py
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'Cannot read application version' }
+          $exe = "release/AttorneyAdventureTranslator-v$version.exe"
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing build output: $exe" }
           if ((Get-Item -LiteralPath $exe).Length -eq 0) { throw "Empty build output: $exe" }
-          $proc = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
+          $proc = Start-Process -FilePath $exe -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Built executable self-test failed with exit code $($proc.ExitCode)" }
+
+          $info = (Get-Item -LiteralPath $exe).VersionInfo
+          if ($info.ProductVersion -ne $version -or $info.FileVersion -ne $version -or $info.OriginalFilename -ne (Split-Path -Leaf $exe)) {
+            throw "Version metadata does not match $exe"
+          }

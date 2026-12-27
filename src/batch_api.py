@@ -13,6 +13,24 @@ from urllib.request import Request, ProxyHandler, build_opener
 import engine
 
 
+def batch_base_url(config):
+    """Return the validated Batch API root without changing the live endpoint."""
+    provider = config.get('provider', 'OpenAI')
+    if provider not in {'OpenAI', 'Custom'}:
+        raise engine.TranslationError('批处理仅支持 OpenAI 或兼容的自定义服务。')
+    base, _ = engine._llm_connection(provider, config)
+    alternate = engine._setting(config, 'batch_base_url')
+    if not alternate:
+        return base
+    if provider != 'Custom':
+        raise engine.TranslationError('仅自定义服务可设置独立批处理地址。')
+    base, _ = engine._llm_connection('Custom', dict(config, base_url=alternate))
+    segments = urlsplit(base).path.strip('/').split('/')
+    if any(segment.lower() in {'files', 'batches'} for segment in segments):
+        raise engine.TranslationError('请填写批处理 API 根地址，不要包含文件或任务路径。')
+    return base
+
+
 class BatchAPI:
     """Transport for OpenAI-compatible Batch and Files APIs."""
 
@@ -20,7 +38,8 @@ class BatchAPI:
         provider = config.get("provider", "OpenAI")
         if provider not in {"OpenAI", "Custom"}:
             raise engine.TranslationError("批处理仅支持 OpenAI 或兼容的自定义服务。")
-        self.base_url, self.headers = engine._llm_connection(provider, config)
+        self.base_url = batch_base_url(config)
+        _, self.headers = engine._llm_connection(provider, config)
         self.timeout = engine._number(config, "timeout", 60, 0.1, 600, "超时秒数")
 
     def _request(self, path, data=None, content_type=None, cancel=None):

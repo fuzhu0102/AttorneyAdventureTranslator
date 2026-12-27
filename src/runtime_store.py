@@ -196,7 +196,7 @@ def clear(project):
             else:
                 db.execute('DELETE FROM runtime_review WHERE lang=? AND version=? AND id=?',
                            (*project._review_key, row_id))
-                if entry_id:
+                if entry_id and entry and str(entry.get('key', '')).startswith('runtime/'):
                     removed_ids.add(entry_id)
         if removed_ids:
             db.executemany('DELETE FROM pending WHERE lang=? AND version=? AND id=?',
@@ -340,7 +340,9 @@ def ignore(project, ids, ignored=True):
             pending_rows = [(rid, entry_id) for rid, entry_id in db.execute(
                 "SELECT id,entry_id FROM runtime_review WHERE lang=? AND version=? AND status='pending'",
                 project._review_key) if rid in ids]
-            removed_ids = {entry_id for _, entry_id in pending_rows if entry_id}
+            removed_ids = {entry_id for _, entry_id in pending_rows
+                           if entry_id in project.by_id
+                           and str(project.by_id[entry_id].get('key', '')).startswith('runtime/')}
             db.executemany("UPDATE runtime_review SET status=? WHERE lang=? AND version=? AND id=? AND status IN ('new','ignored','pending')",
                            (('ignored', *project._review_key, rid) for rid in ids))
             if removed_ids:

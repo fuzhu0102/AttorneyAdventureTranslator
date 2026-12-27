@@ -6,16 +6,18 @@ Translate the Steam edition of **Attorney Adventure** on Windows, including menu
 
 ## Play in Simplified Chinese
 
-[Download the Windows app (v0.1.8.1)](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/AttorneyAdventureTranslator-v0.1.8.1.exe) · [Download the Chinese pack (zh-CN.json)](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.8.1/zh-CN.json)
+[Download the Windows app (v0.1.9)](https://github.com/fuzhu0102/AttorneyAdventureTranslator/releases/download/v0.1.9/AttorneyAdventureTranslator-v0.1.9.exe) · [Download the Chinese pack (zh-CN0.7.3(261227).json)](https://raw.githubusercontent.com/fuzhu0102/AttorneyAdventureTranslator/v0.1.9/translations/zh-CN0.7.3%28261227%29.json)
 
 1. Download both files. Run the EXE from a folder you can write to. Click **EN** in the lower left to switch the app to English.
 2. In **Workspace**, select the game folder, set **Target language** to **Simplified Chinese** and click **Scan game**. To find the folder, right-click the game in Steam and choose **Manage → Browse local files**. The folder may be named `Alien Attorney Adventure`.
-3. Open **Translation Memory → Import memory…**, select `zh-CN.json` and confirm.
+3. Open **Translation Memory → Import memory…**, select `zh-CN0.7.3(261227).json` and confirm.
 4. Close the game. In **Workspace**, click **Install patch…**, then start the game from Steam.
 
-The pack contains 14,718 machine-translated entries. It fills only matching empty entries and leaves your edits intact. The number imported depends on your game version and existing translations. A second import may add zero entries.
+The pack contains 14,734 machine-translated entries for game version 0.7.3; compared with the previous pack, it adds 16 entries and updates 24. By default, it fills matching empty entries. Confirm updates separately to replace unchanged translations from the older pack. The number imported depends on your game version and existing translations. A second import may add zero entries.
 
-**Personal backups work differently.** Importing a file you created with **Export memory…** can replace matching unlocked translations. Both import methods preserve locked entries.
+`zh-CN0.7.3(261227).json` means Simplified Chinese for game version 0.7.3, dated December 27, 2026. Older filenames still work, and the previous pack remains at [translations/zh-CN.json](translations/zh-CN.json). Updates require a matching game version. Locked entries and conflicting edits are skipped.
+
+**Importing a personal backup can replace matching unlocked translations.** Both import methods preserve locked entries.
 
 ## Known limitations
 
@@ -61,11 +63,11 @@ Translation and review have separate context settings, from 0 to 30 entries per 
 </details>
 
 <details>
-<summary>Submit a Batch job</summary>
+<summary>Use Batch asynchronously</summary>
 
-Choose OpenAI API or a Custom provider that supports Batch. Select **Quick translation** or **Context-aware translation**. **Batch translation…** submits untranslated, unlocked entries. **Batch retranslate all…** includes existing unlocked translations.
+In **Settings**, choose OpenAI API or a Custom provider compatible with the OpenAI Files and Batch APIs. Select **Quick translation** or **Context-aware translation**, enable **Batch asynchronous calls** in the model profile, and save the profile. For Custom providers, the optional **Batch API root address** defaults to the regular service address when blank. The same API key is sent to the address you enter.
 
-Processing can take 24 hours. Pricing depends on the provider. While a job is pending, the app pauses immediate translation and retranslation. Reopen the app, scan the game and select **Check Batch job** to retrieve results.
+The Workspace has separate translation and review cards. **Translate**, retranslation and **Start review** use the selected model profile. Batch review saves suggestions for you to inspect and apply; it does not automatically replace translations. Processing can take 24 hours and pricing depends on the provider. Reopen the app, scan the game and use **Check Batch translation** or **Check Batch review** to retrieve an in-flight job.
 
 **Pausing or forgetting a job does not cancel it with the provider.** Forgetting removes the local link to its results. Resubmitting may cost you twice.
 
@@ -98,8 +100,10 @@ Open **Settings → Open data folder** to find these files beside the EXE.
 | Item | Contents |
 | --- | --- |
 | `config.json` | Settings and saved profiles |
-| `translation-memory` | Translations, review suggestions, analyzed missed text records and the original game backup |
+| `translation-memory` | Translations, review suggestions and analyzed missed text records |
 | `logs` | Diagnostics, also available in **Workspace → Run log…**. They exclude API keys, source text and translations. |
+
+The original backup `app.asar.<original SHA-256>.bak` and `AttorneyAdventureTranslator.install.json` are kept beside the game’s `resources/app.asar`. Keep both files together. Older installations may still need their backup in `translation-memory/originals`.
 
 When moving to another PC, copy `config.json` and `translation-memory` with the EXE. Sign in again or re-enter keys if needed. On first launch with an empty data folder, the app looks for older settings and translations in your Windows user directory. Raw missed text logs stay in `%APPDATA%\attorney-adventure\AttorneyAdventureTranslator`; clicking **Read and analyze** copies the analyzed results and records into `translation-memory/translations.db` so they travel with the portable folder. Before migrating or sharing that folder, you can clear the collected records with **Missed text → Clear records…** at any time. **Clear records…** removes the analyzed records for the current game version and target language from `translation-memory/translations.db` in the portable folder. Saved translations and raw logs under `%APPDATA%` are not affected; if the raw log has not been moved, **Read and analyze** imports it again.
 

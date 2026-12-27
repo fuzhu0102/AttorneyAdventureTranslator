@@ -34,6 +34,35 @@ class RuntimeStoreTests(TestCase):
                 self.assertEqual(len(q.entries),1)
                 self.assertEqual(q.runtime_items()[0]['entry_id'],entry['id'])
 
+    def test_clear_and_ignore_preserve_pending_original_slot(self):
+        import game
+        source='The hearing for {0} begins today.'
+        for action in ('clear', 'ignore'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as d:
+                root=Path(d); folder=root/'game'; archive=folder/'resources/app.asar'; archive.parent.mkdir(parents=True); archive.write_bytes(b'original')
+                candidate=game._Candidate(source,'original','renderer/original',('{0}',),2,1)
+                entry=candidate.entry()
+                scan=lambda _: SimpleNamespace(fingerprint=backend._sha(archive),version='x',entries=[entry],_candidates={entry['id']:candidate},_inline_skeletons={('p',source)})
+                with patch.object(backend,'DATA',root/'data'), patch.object(backend,'game',SimpleNamespace(scan=scan)), patch.dict('os.environ',{'APPDATA':str(root)}):
+                    p=backend.Project(str(folder),'zh-CN')
+                    log=root/'attorney-adventure/AttorneyAdventureTranslator'/f'{p.scan.fingerprint}-zh-CN.jsonl'; log.parent.mkdir(parents=True)
+                    log.write_text(json.dumps({'id':'e','kind':'slot','text':source,'template':source,'context':'p'})+'\n',encoding='utf8')
+                    row=p.runtime_items(refresh=True)[0]
+                    self.assertEqual(p.runtime_add([row['id']]),{entry['id']})
+                    with p._database() as db:
+                        db.execute('INSERT INTO pending VALUES (?,?,?)',(*p._review_key,entry['id']))
+                    p.unfinished_ids.add(entry['id'])
+                    if action == 'clear':
+                        runtime_store.clear(p)
+                    else:
+                        p.runtime_ignore([row['id']])
+                    self.assertIn(entry['id'],p.unfinished_ids)
+                    self.assertIn(entry['id'],p.by_id)
+                    with p._database() as db:
+                        self.assertEqual(db.execute('SELECT count(*) FROM pending WHERE lang=? AND version=? AND id=?',(*p._review_key,entry['id'])).fetchone()[0],1)
+                    q=backend.Project(str(folder),'zh-CN')
+                    self.assertIn(entry['id'],q.unfinished_ids)
+
     def test_confirm_persist_and_ignore(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); folder=root/'game'; archive=folder/'resources/app.asar'; archive.parent.mkdir(parents=True); archive.write_bytes(b'original')

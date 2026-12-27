@@ -112,7 +112,8 @@ def _read_exact(file, size: int) -> bytes:
 
 def _archive_path(folder: str) -> Path:
     path = Path(folder)
-    if path.is_file() and path.name.lower() == "app.asar":
+    if path.is_file() and (path.name.lower() == "app.asar" or
+                           re.fullmatch(r"app\.asar\.[0-9a-f]{64}\.bak", path.name)):
         return path
     for candidate in (path / "resources" / "app.asar", path / "app.asar"):
         if candidate.is_file():

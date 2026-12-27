@@ -39,7 +39,9 @@ from version import APP_VERSION
 APP_NAME = "Attorney Adventure Translator"
 SUBSCRIPTION = "ChatGPT Subscription"
 USAGE_URL = "https://chatgpt.com/settings/usage"
-WORK_JOBS = ("翻译文本", "复核译文", "Batch 翻译")
+REVIEW_JOBS = ("复核译文", "Batch 复核")
+BATCH_JOBS = ("Batch 翻译", "Batch 复核")
+WORK_JOBS = ("翻译文本", "复核译文", *BATCH_JOBS)
 _PENDING_UNSET = object()
 LANGUAGES = (
     ("简体中文", "zh-CN"), ("繁体中文", "zh-TW"), ("日本语", "ja"), ("韩语", "ko"),
@@ -149,6 +151,8 @@ def normalize_profile(source: object) -> dict:
         mode = "context" if normalized["provider"] in engine.LLM_PROVIDERS else "quick"
     normalized["mode"] = mode if mode in ("quick", "context", "hybrid") else "quick"
     normalized["parallel"] = source.get("parallel") is True
+    normalized["batch_enabled"] = source.get("batch_enabled") is True
+    normalized["batch_base_url"] = profile_text(source.get("batch_base_url")).strip()
     scope = source.get("review_scope")
     normalized["review_scope"] = scope if scope in ("single", "segment") else "single"
     for name, (low, high, default) in PROFILE_NUMBERS.items():
@@ -437,6 +441,60 @@ class MemoryFilter(QSortFilterProxyModel):
             self.query in str(entry.get(key, "")).casefold()
             for key in ("source", "translation", "key", "context", "id")
         )
+
+
+class SharedImportPreview(QDialog):
+    """Review a shared package before choosing whether to update existing entries."""
+    def __init__(self, parent, preview, current_version=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("共享译文包预览"))
+        self.resize(900, 520)
+        self.update_existing = False
+        self.version_mismatch = bool(preview.get("version_mismatch"))
+        layout = QVBoxLayout(self)
+        unknown = tr("未知")
+        layout.addWidget(QLabel(tr("译文包游戏版本：{package} · 发布日期：{date} · 修订：{revision} · 当前游戏版本：{current}",
+                                  package=preview.get("game_version") or unknown, date=preview.get("release_date") or unknown,
+                                  revision=preview.get("revision") or unknown, current=current_version or unknown)))
+        if self.version_mismatch:
+            warning = QLabel(tr("译文包与当前游戏版本不同，只能填补匹配的空白条目，不能更新已有译文。"))
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+        layout.addWidget(QLabel(tr("补空 {fill} · 可更新 {update} · 冲突 {conflict} · 锁定 {locked}",
+                                  fill=preview['fill_count'], update=preview['update_count'],
+                                  conflict=preview['conflict_count'], locked=preview['locked_count'])))
+        layout.addWidget(QLabel(tr("冲突和锁定条目不会更改。")))
+        table = QTableWidget(0, 5, self)
+        table.setHorizontalHeaderLabels([tr("类型"), tr("原文"), tr("原译文"), tr("新译文"), tr("来源")])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for entry in sorted(preview['examples'], key=lambda item: 0 if item.get('kind') == 'update' else 1):
+            row = table.rowCount()
+            table.insertRow(row)
+            kind = {'fill': tr('补空'), 'update': tr('可更新'), 'conflict': tr('冲突'), 'locked': tr('锁定')}.get(entry['kind'], entry['kind'])
+            values = (kind, entry.get('source', ''), entry.get('old', ''), entry.get('new', ''),
+                      tr('与旧版译文相同（无导入记录）') if entry.get('inferred') else '')
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(str(value or ''))
+                cell.setToolTip(str(value or ''))
+                table.setItem(row, column, cell)
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(self)
+        cancel = buttons.addButton(tr('取消'), QDialogButtonBox.ButtonRole.RejectRole)
+        fill = buttons.addButton(tr('仅填空'), QDialogButtonBox.ButtonRole.AcceptRole)
+        update = buttons.addButton(tr('确认更新并填空'), QDialogButtonBox.ButtonRole.ActionRole)
+        cancel.clicked.connect(self.reject)
+        fill.clicked.connect(self.accept)
+        update.clicked.connect(self._accept_update)
+        fill.setDefault(True)
+        update.setEnabled(preview['update_count'] > 0 and not self.version_mismatch)
+        layout.addWidget(buttons)
+
+    def _accept_update(self):
+        if self.version_mismatch:
+            return
+        self.update_existing = True
+        self.accept()
 
 
 class EntryEditor(QDialog):
@@ -1225,7 +1283,8 @@ class Window(QMainWindow):
         self.profile_hint = label("", "Body", wrap=True)
         self.go_settings = button(tr("服务设置"), lambda: self.change_page(2))
         title = layout.takeAt(0).widget()
-        layout.addLayout(row(title, 1, self.go_settings))
+        self.run_log_button = button(tr("运行日志…"), self.show_run_log)
+        layout.addLayout(row(title, 1, with_help(self.run_log_button, "运行日志…"), self.go_settings))
         layout.addWidget(self.profile_hint)
         self.usage_display = QWidget()
         usage_layout = row(label(tr("正在使用 ChatGPT 方案"), "Body"), button(tr("管理用量"), self.open_chatgpt_usage), 1)
@@ -1236,8 +1295,12 @@ class Window(QMainWindow):
         layout.addWidget(self.estimate)
         self.runtime_summary = label("", "Body", wrap=True)
         layout.addWidget(self.runtime_summary)
-        self.run_log_button = button(tr("运行日志…"), self.show_run_log)
-        layout.addLayout(row(with_help(self.run_log_button, "运行日志…"), 1))
+        self.translation_status = QVBoxLayout()
+        layout.addLayout(self.translation_status)
+        self.progress_panel = QWidget()
+        progress = QVBoxLayout(self.progress_panel)
+        progress.setContentsMargins(0, 0, 0, 0)
+        self.translation_status.addWidget(self.progress_panel)
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedHeight(8)
@@ -1249,29 +1312,41 @@ class Window(QMainWindow):
         self.eta_label.setAccessibleName(tr("预计剩余时间"))
         self.eta_display = with_help(self.eta_label, "预计剩余时间")
         self.eta_display.hide()
-        layout.addWidget(self.progress_bar)
-        layout.addLayout(row(self.progress_message, self.eta_display))
+        progress.addWidget(self.progress_bar)
+        progress.addLayout(row(self.progress_message, self.eta_display))
+        self.batch_button = button(tr("查收 Batch 翻译"), self.check_batch)
+        self.batch_forget_button = button(tr("忘记本地任务…"), self.forget_batch)
+        self.batch_controls = QWidget()
+        actions = row(with_help(self.batch_button, "Batch 异步调用"), self.batch_forget_button, 1)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.batch_controls.setLayout(actions)
+        self.batch_controls.hide()
+        progress.addWidget(self.batch_controls)
         self.translate_button = button(tr("开始翻译"), self.translate, primary=True)
         self.retranslate_all_button = button(tr("重译全部未锁定条目…"), self.retranslate_all)
-        self.batch_button = button(tr("Batch 异步翻译…"), self.batch_translation)
-        self.batch_force_button = button(tr("Batch 重译全部…"), lambda: self.batch_translation(force=True))
-        self.batch_forget_button = button(tr("忘记本地任务…"), self.forget_batch)
         self.resume_button = button(tr("继续上次翻译"), self.resume_translation)
         self.cancel_button = button(tr("暂停翻译"), self.cancel_translation)
         self.resume_control = with_help(self.resume_button, "继续上次翻译")
-        layout.addLayout(row(with_help(self.translate_button, "开始翻译"), self.resume_control, self.cancel_button, 1))
-        layout.addLayout(row(with_help(self.retranslate_all_button, "重译全部未锁定条目…"), 1))
-        layout.addLayout(row(with_help(self.batch_button, "Batch 异步翻译…"), self.batch_force_button, 1))
-        layout.addLayout(row(self.batch_forget_button, 1))
-        self.review_button = button(tr("开始复核"), self.review)
+        layout.addLayout(row(with_help(self.translate_button, "开始翻译"), self.resume_control, self.cancel_button,
+                             1, with_help(self.retranslate_all_button, "重译全部未锁定条目…")))
+        page.addWidget(translation)
+
+        review, layout = card(tr("译文复核"))
+        self.review_summary = label("", "Body", wrap=True)
+        layout.addWidget(self.review_summary)
+        self.review_status = QVBoxLayout()
+        layout.addLayout(self.review_status)
+        self.review_button = button(tr("开始复核"), self.review, primary=True)
+        self.review_cancel_button = button(tr("暂停复核"), self.cancel_translation)
         self.review_suggestions_button = button(tr("查看复核建议…"), self.show_review_suggestions)
-        layout.addLayout(row(with_help(self.review_button, "开始复核"), with_help(self.review_suggestions_button, "查看复核建议…"), 1))
+        layout.addLayout(row(with_help(self.review_button, "开始复核"), self.review_cancel_button,
+                             with_help(self.review_suggestions_button, "查看复核建议…"), 1))
         self.review_hint = label(tr("机器翻译初稿已保存。可切换到语言模型，复核术语、人物称谓和线索的一致性。"), "Body", wrap=True)
         self.review_hint.hide()
         layout.addWidget(self.review_hint)
-        page.addWidget(translation)
+        page.addWidget(review)
 
-        patch, layout = card(tr("游戏补丁"), tr("安装前退出游戏。安装时会备份当前版本的原始文件，供恢复使用。"))
+        patch, layout = card(tr("游戏补丁"), tr("安装前退出游戏。原版备份保存在游戏文件旁；请保留旧版备份。"))
         self.patch_status = label(tr("等待扫描"), "Status")
         self.build_button = button(tr("导出 app.asar…"), self.build_patch)
         self.install_button = button(tr("安装到游戏…"), self.install)
@@ -1523,7 +1598,7 @@ class Window(QMainWindow):
         if pending:
             offer_error(self, tr("存在 Batch 任务"), tr("请先查收或忘记本地 Batch 任务，以免重复收费。"))
             return
-        if confirm(self, tr("翻译新加入的条目"), tr("将所选的 {count:,} 条未锁定且未翻译文本交给当前所选服务处理？服务商可能收费。", count=len(eligible)), tr("开始翻译")):
+        if self.collect_profile().get("batch_enabled") or confirm(self, tr("翻译新加入的条目"), tr("将所选的 {count:,} 条未锁定且未翻译文本交给当前所选服务处理？服务商可能收费。", count=len(eligible)), tr("开始翻译")):
             self.start_translation(only_ids=eligible, runtime_incremental=True)
 
     def clear_runtime(self) -> None:
@@ -1591,6 +1666,15 @@ class Window(QMainWindow):
         layout.addLayout(workflow)
         self.primary_fields = ServiceFields(self)
         layout.addWidget(self.primary_fields)
+        self.batch_settings_form = self.primary_fields.form
+        self.batch_enabled = QCheckBox(tr("Batch 异步调用"))
+        self.batch_settings_form.addRow("", row(with_help(self.batch_enabled, "Batch 异步调用"), 1))
+        self.batch_base_url = QLineEdit()
+        self.batch_base_url.setPlaceholderText(tr("留空使用普通服务地址"))
+        self.batch_address_row = self.batch_base_url
+        form_row(self.batch_settings_form, "Batch 专用 API 根地址", self.batch_address_row)
+        self.batch_settings_note = label("", "Body", wrap=True)
+        self.batch_settings_form.addRow("", self.batch_settings_note)
         self.mode.currentIndexChanged.connect(self.refresh_mode)
         page.addWidget(service)
 
@@ -1690,6 +1774,12 @@ class Window(QMainWindow):
         for name in PROFILE_NUMBERS:
             getattr(self, name).valueChanged.connect(self.refresh_profile_status)
         self.parallel.toggled.connect(self.refresh_profile_status)
+        self.parallel.toggled.connect(self.refresh_batch_settings)
+        self.batch_enabled.toggled.connect(self.refresh_batch_settings)
+        self.batch_enabled.toggled.connect(self.refresh_profile_status)
+        self.batch_base_url.textChanged.connect(self.refresh_profile_status)
+        self.primary_fields.provider.currentIndexChanged.connect(self.refresh_batch_settings)
+        self.mode.currentIndexChanged.connect(self.refresh_batch_settings)
 
     def spin(self, setting: str, suffix: str) -> QSpinBox:
         low, high, _ = PROFILE_NUMBERS[setting]
@@ -1717,12 +1807,28 @@ class Window(QMainWindow):
         for name in PROFILE_NUMBERS:
             getattr(self, name).setValue(profile[name])
         self.parallel.setChecked(profile["parallel"])
-        self.concurrency.setEnabled(self.parallel.isChecked())
+        self.batch_enabled.setChecked(profile["batch_enabled"])
+        self.batch_base_url.setText(profile["batch_base_url"])
+        self.refresh_batch_settings()
         self._loading_profile = False
         self.refresh_review_scope()
         self.refresh_context_depth()
         self.refresh_mode()
         self.refresh_profile_status()
+
+    def refresh_batch_settings(self) -> None:
+        provider = self.primary_fields.provider.currentData()
+        eligible = provider in ("OpenAI", "Custom") and self.mode.currentData() in ("quick", "context")
+        self.batch_enabled.setEnabled(eligible)
+        realtime = not (eligible and self.batch_enabled.isChecked())
+        self.parallel.setEnabled(realtime)
+        self.concurrency.setEnabled(realtime and self.parallel.isChecked())
+        self.batch_base_url.setEnabled(eligible and provider == "Custom")
+        self.batch_settings_form.setRowVisible(self.batch_address_row, provider == "Custom")
+        note = ("Batch 仅支持 OpenAI 或 Custom 的快速或上下文模式。" if not eligible else
+                "OpenAI Batch 使用官方地址。" if provider == "OpenAI" else
+                "自定义地址将接收同一个 API 密钥。")
+        self.batch_settings_note.setText(tr(note))
 
     def refresh_mode(self) -> None:
         if not hasattr(self, "secondary_card") or not hasattr(self, "prompt_card"):
@@ -1760,6 +1866,8 @@ class Window(QMainWindow):
             "timeout": self.timeout.value(), "retries": self.retries.value(),
             "batch_size": self.batch_size.value(), "concurrency": self.concurrency.value(),
             "parallel": self.parallel.isChecked(), "context_depth": self.context_depth.value(),
+            "batch_enabled": self.batch_enabled.isChecked() and self.primary_fields.provider.currentData() in ("OpenAI", "Custom") and self.mode.currentData() in ("quick", "context"),
+            "batch_base_url": self.batch_base_url.text().strip(),
             "review_scope": self.review_scope.currentData(), "review_context_depth": self.review_context_depth.value(),
             "review_prompt": self.review_prompt.toPlainText(),
             "secondary": self.secondary_fields.values(),
@@ -2211,35 +2319,75 @@ class Window(QMainWindow):
         if self.project_matches():
             self.start_translation(only_ids=set(self.project.unfinished_ids), resume=True)
 
-    def batch_translation(self, *, force: bool = False) -> None:
+    def check_batch(self) -> None:
+        if self._worker is None and self.project_matches():
+            self.batch_translation(check=True)
+
+    def batch_translation(self, *, force: bool = False, review: bool = False,
+                          config: dict | None = None, check: bool = False) -> None:
         if self._worker is not None or not self.project_matches():
-            return
-        config = self.collect_profile()
-        config["ui_language"] = getattr(self, "ui_language", "zh-CN")
-        if config["provider"] not in ("OpenAI", "Custom") or config["mode"] not in ("quick", "context"):
-            self.change_page(2)
-            offer_error(self, tr("请调整翻译路径"), tr("Batch 异步翻译需要 OpenAI API 或 Custom 兼容服务，并使用快速或上下文翻译。"))
-            return
-        if not self.validate_services([config]):
             return
         project = self.project
         try:
             pending = project.batch_pending()
+            if pending:
+                review = getattr(project, "batch_operation", lambda: "translate")() == "review"
         except (OSError, ValueError, sqlite3.Error) as error:
             offer_error(self, tr("无法读取本地 Batch 任务"), error)
             return
-        if pending and force:
+        if check and not pending:
             return
+        if pending:
+            if force or (config is not None and not check):
+                return
+        config = dict(self.collect_profile() if config is None else config)
+        if config["provider"] != "Custom":
+            config.pop("batch_base_url", None)
+        if config["provider"] not in ("OpenAI", "Custom") or config["mode"] not in ("quick", "context"):
+            self.change_page(2)
+            offer_error(self, tr("请调整翻译路径"), tr("请切换到提交任务时使用的服务与地址。"))
+            return
+        if not self.validate_services([config]):
+            return
+        config["ui_language"] = getattr(self, "ui_language", "zh-CN")
         config["batch_action"] = "check" if pending else "submit"
         if not pending:
-            count = sum(not entry.get("locked") and (force or not entry.get("translation")) for entry in project.entries)
-            message = tr("提交全部 {count:,} 条未锁定文本进行 Batch 重译？已有译文可能被替换。费用取决于服务商，处理可能需要 24 小时。暂停不会取消服务端任务；重新打开应用后可继续查收。", count=count) if force else tr("提交 {count:,} 条未翻译且未锁定的文本进行 Batch 异步翻译？费用取决于服务商，处理可能需要 24 小时。暂停不会取消服务端任务；重新打开应用后可继续查收。", count=count)
-            if not count or not confirm(self, tr("提交 Batch 翻译"), message, tr("提交")):
+            only = config.get("only_ids")
+            if review:
+                count = (project.review_ready_count() if hasattr(project, "review_ready_count") else
+                         project.review_remaining or sum(bool(e.get("translation")) and not e.get("locked") for e in project.entries))
+                message = tr("提交 {count:,} 条已有译文进行 Batch 复核？结果仅保存为建议，确认后才会应用。服务商可能收费，暂停不会取消云端任务。", count=count)
+            else:
+                count = sum(not e.get("locked") and (force or not e.get("translation"))
+                            and (only is None or e["id"] in only) for e in project.entries)
+                if force and only is not None:
+                    message = tr("提交所选 {count:,} 条未锁定文本进行 Batch 重译？已有译文可能被替换。服务商可能收费，暂停不会取消云端任务。", count=count)
+                elif force:
+                    message = tr("提交全部 {count:,} 条未锁定文本进行 Batch 重译？已有译文可能被替换。费用取决于服务商，处理可能需要 24 小时。暂停不会取消服务端任务；重新打开应用后可继续查收。", count=count)
+                else:
+                    message = tr("提交 {count:,} 条未翻译且未锁定的文本进行 Batch 异步翻译？费用取决于服务商，处理可能需要 24 小时。暂停不会取消服务端任务；重新打开应用后可继续查收。", count=count)
+            if config.get("batch_base_url"):
+                from batch_api import batch_base_url
+                try:
+                    address = batch_base_url(config)
+                except engine.TranslationError as error:
+                    offer_error(self, tr("请补全服务设置"), error)
+                    return
+                message += "\n\n" + tr("Batch 服务地址为 {address}。请求会使用当前方案的 API 密钥。", address=address)
+            if not count:
+                self.show_progress("等待可复核的译文。" if review else "没有需要翻译的条目。")
+                return
+            if not confirm(self, tr("提交 Batch 复核" if review else "提交 Batch 翻译"), message, tr("提交")):
                 return
         self.progress_bar.setRange(0, 0)
         self.show_progress("正在处理 Batch 任务…")
-        self.start_job("Batch 翻译", lambda job: project.batch_translate(config, force, job.cancel, job.progress.emit),
-                       lambda summary: self.translation_complete(str(summary), False))
+        if review:
+            self._recommend_review = False
+            self.start_job("Batch 复核", lambda job: project.batch_review(config, job.cancel, job.progress.emit),
+                           lambda summary: self.show_progress(str(summary), backend_text=True))
+        else:
+            self.start_job("Batch 翻译", lambda job: project.batch_translate(config, force, job.cancel, job.progress.emit),
+                           lambda summary: self.translation_complete(str(summary), False))
 
     def forget_batch(self) -> None:
         if self._worker is not None or not self.project_matches():
@@ -2267,7 +2415,7 @@ class Window(QMainWindow):
         if not ids:
             return
         message = tr("重译全部 {count:,} 条未锁定文本？已有译文可能被替换，并产生服务费用。", count=len(ids))
-        if confirm(self, tr("强制重译"), message, tr("开始重译")):
+        if getattr(self, "collect_profile", dict)().get("batch_enabled") or confirm(self, tr("强制重译"), message, tr("开始重译")):
             self.start_translation(only_ids=ids)
 
     def retranslate_selected(self) -> None:
@@ -2275,7 +2423,7 @@ class Window(QMainWindow):
         if not ids:
             return
         message = tr("重译所选的 {count:,} 条未锁定文本？已有译文可能被替换，并产生服务费用。", count=len(ids))
-        if confirm(self, tr("重译选中条目"), message, tr("开始重译")):
+        if self.collect_profile().get("batch_enabled") or confirm(self, tr("重译选中条目"), message, tr("开始重译")):
             self.start_translation(only_ids=ids)
 
     def start_translation(self, *, only_ids: set[str] | None = None, resume: bool = False, runtime_incremental: bool = False) -> None:
@@ -2299,13 +2447,17 @@ class Window(QMainWindow):
             self.change_page(2)
             offer_error(self, tr("请调整翻译路径"), message)
             return
-        services = [config, config["secondary"]] if mode == "hybrid" else [config]
-        if not self.validate_services(services):
-            return
         if only_ids is not None:
             config["only_ids"] = only_ids
         if resume:
             config["resume_retranslation"] = True
+        if config.get("batch_enabled"):
+            self.change_page(0)
+            self.batch_translation(config=config, force=only_ids is not None and not runtime_incremental)
+            return
+        services = [config, config["secondary"]] if mode == "hybrid" else [config]
+        if not self.validate_services(services):
+            return
         project = self.project
         self.change_page(0)
         self.progress_bar.setRange(0, 0)
@@ -2363,7 +2515,18 @@ class Window(QMainWindow):
     def review(self) -> None:
         if self._worker is not None or not self.project_matches():
             return
+        try:
+            pending = getattr(self.project, "batch_pending", lambda: False)()
+        except (OSError, ValueError, sqlite3.Error) as error:
+            offer_error(self, tr("无法读取本地 Batch 任务"), error)
+            return
+        if pending:
+            offer_error(self, tr("存在 Batch 任务"), tr("请先查收或忘记本地 Batch 任务，以免重复收费。"))
+            return
         config = self.collect_profile()
+        if config.get("batch_enabled"):
+            self.batch_translation(config=config, review=True)
+            return
         service = config["secondary"] if config["mode"] == "hybrid" else config
         if service["provider"] not in engine.LLM_PROVIDERS:
             self.change_page(2)
@@ -2387,7 +2550,8 @@ class Window(QMainWindow):
             self._eta_timer.stop()
             self.eta_display.hide()
             self.cancel_button.setEnabled(False)
-            text = ("正在暂停。服务端 Batch 任务不会取消，可稍后继续查收。" if self._job_name == "Batch 翻译" else "正在暂停。已保存的建议可随时查看，剩余条目可继续复核。" if self._job_name == "复核译文" else "正在暂停。已保存的译文可在下次翻译时继续使用。")
+            self.review_cancel_button.setEnabled(False)
+            text = ("正在暂停。服务端 Batch 任务不会取消，可稍后继续查收。" if self._job_name in BATCH_JOBS else "正在暂停。已保存的建议可随时查看，剩余条目可继续复核。" if self._job_name == "复核译文" else "正在暂停。已保存的译文可在下次翻译时继续使用。")
             self.show_progress(text)
 
     def show_review_suggestions(self) -> None:
@@ -2424,7 +2588,7 @@ class Window(QMainWindow):
 
     def install(self) -> None:
         project = self.project
-        if not confirm(self, tr("安装翻译补丁"), tr("关闭游戏后再继续。将在以下目录安装 {target} 翻译，并保留当前版本的原始文件供恢复。\n\n{folder}", target=self.project_target, folder=self.project_folder), tr("安装补丁")):
+        if not confirm(self, tr("安装翻译补丁"), tr("关闭游戏后再继续。将在以下目录安装 {target} 翻译，原版备份保存在游戏文件旁。请保留旧版备份。\n\n{folder}", target=self.project_target, folder=self.project_folder), tr("安装补丁")):
             return
         project.collect_runtime = self.runtime_collect.isChecked()
         self.start_job("安装翻译补丁", lambda job: project.install(), lambda count: self.show_progress("已安装 {count:,} 条译文。可以启动游戏查看。", count=count))
@@ -2470,12 +2634,22 @@ class Window(QMainWindow):
     def import_memory(self) -> None:
         project = self.project
         path, _ = QFileDialog.getOpenFileName(self, tr("导入译文库"), "", tr("译文库 (*.json)"), options=QFileDialog.Option.DontUseNativeDialog)
-        if path and confirm(self, tr("导入译文库"), tr("共享译文包只补空白，个人备份会更新匹配的未锁定译文。锁定条目始终保留。"), tr("导入")):
-            self.start_job("导入译文库", lambda job: project.import_memory(path), lambda count: self.memory_notice(tr("已导入 {count:,} 条译文。", count=count)))
+        if not path:
+            return
+        def previewed(preview):
+            if preview is None:
+                if confirm(self, tr("导入译文库"), tr("共享译文包只补空白，个人备份会更新匹配的未锁定译文。锁定条目始终保留。"), tr("导入")):
+                    self.start_job("导入译文库", lambda job: project.import_memory(path), lambda count: self.memory_notice(tr("已导入 {count:,} 条译文。", count=count)))
+                return
+            dialog = SharedImportPreview(self, preview, project.version)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                package_hash = preview['package_sha256']
+                self.start_job("导入译文库", lambda job: project.import_memory(path, expected_package_sha256=package_hash, allow_updates=dialog.update_existing, expected_preview_sha256=preview['preview_sha256'] if dialog.update_existing else None), lambda count: self.memory_notice(tr("已导入 {count:,} 条译文。", count=count)))
+        self.start_job("导入译文库", lambda job: project.preview_shared_update(path), previewed)
 
     def export_memory(self) -> None:
         project = self.project
-        path, _ = QFileDialog.getSaveFileName(self, tr("导出译文库"), tr("译文库-{target}.json", target=self.project_target), tr("译文库 (*.json)"), options=QFileDialog.Option.DontUseNativeDialog)
+        path, _ = QFileDialog.getSaveFileName(self, tr("导出译文库"), project.memory_filename(), tr("译文库 (*.json)"), options=QFileDialog.Option.DontUseNativeDialog)
         if path:
             if Path(path).suffix.lower() != ".json":
                 path += ".json"
@@ -2524,6 +2698,13 @@ class Window(QMainWindow):
             return
         self.glossary.setPlainText(result)
 
+    def place_progress(self, review: bool) -> None:
+        host = self.review_status if review else self.translation_status
+        if host.indexOf(self.progress_panel) < 0:
+            host.addWidget(self.progress_panel)
+            self.progress_panel.show()
+        self.progress_bar.setAccessibleName(tr("复核进度" if review else "翻译进度"))
+
     def start_job(self, name: str, action: Callable, done: Callable, *, report_error: bool = True) -> None:
         if self._worker is not None:
             return
@@ -2534,7 +2715,9 @@ class Window(QMainWindow):
         self._worker = Job(action, self)
         self._worker.progress.connect(self.on_progress)
         self._worker.finished.connect(self.job_finished)
-        if name in WORK_JOBS:
+        if name in WORK_JOBS or name == "扫描游戏":
+            self.place_progress(name in REVIEW_JOBS)
+        if name in WORK_JOBS and name not in BATCH_JOBS:
             self._eta_counts = (0, 0)
             self._eta_started = monotonic()
             self.eta_display.show()
@@ -2680,27 +2863,41 @@ class Window(QMainWindow):
         self.runtime_clear_button.setEnabled(not busy and matches and bool(self._runtime_rows) and not batch_unknown and not batch_active)
         self.translate_button.setEnabled(not busy and matches and not batch_unknown and not batch_active and self._pending > 0)
         self.retranslate_all_button.setEnabled(not busy and matches and not batch_unknown and not batch_active and any(not entry.get("locked") for entry in entries))
-        self.batch_button.setText(tr("查收 Batch 任务" if batch_active else "Batch 异步翻译…"))
-        self.batch_button.setEnabled(not busy and matches and not batch_unknown and (batch_active or self._pending > 0))
-        self.batch_force_button.setEnabled(not busy and matches and not batch_unknown and not batch_active and any(not entry.get("locked") for entry in entries))
-        self.batch_forget_button.setVisible(batch_active)
-        self.batch_forget_button.setEnabled(not busy and batch_active)
-        self.batch_button.setToolTip(tr("存在 Batch 任务时，请先查收或忘记本地任务，以免重复收费。") if batch_active else "")
+        self.batch_controls.setVisible(batch_active)
+        self.batch_button.setEnabled(batch_active)
+        self.batch_forget_button.setEnabled(batch_active)
+        if batch_active:
+            try:
+                review_batch = getattr(project, "batch_operation", lambda: "translate")() == "review"
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self._record_database_error(error)
+                batch_pending = None
+                batch_unknown, batch_active = True, False
+                self.batch_controls.hide()
+            else:
+                self.batch_button.setText(tr("查收 Batch 复核" if review_batch else "查收 Batch 翻译"))
+                self.place_progress(review_batch)
         if not busy:
             unfinished = len(project.unfinished_ids) if matches else 0
-            self.resume_control.setVisible(unfinished > 0)
+            self.resume_control.setVisible(unfinished > 0 and not batch_unknown and not batch_active)
             self.resume_button.setToolTip(tr("上次翻译还有 {count:,} 条待处理。", count=unfinished))
             review_remaining = project.review_remaining if matches else 0
             review_ready = sum(bool(entry.get("translation")) and not entry.get("locked") for entry in entries)
             self.review_button.setText(tr("继续复核" if review_remaining else "开始复核"))
             self.review_button.setToolTip(tr("可复核 {count:,} 条已有译文。复核建议需要确认后才会应用。", count=review_remaining or review_ready))
             self._can_review = bool(review_remaining or review_ready)
+            self.review_summary.setText(self.review_button.toolTip() if self._can_review else tr("等待可复核的译文。"))
         self.resume_button.setEnabled(not busy and not batch_unknown and not batch_active)
-        self.review_button.setEnabled(not busy and matches and self._can_review)
+        self.review_button.setEnabled(not busy and matches and not batch_unknown and not batch_active and self._can_review)
         self.review_suggestions_button.setEnabled(not busy and matches)
         self.review_hint.setVisible(not busy and matches and self._recommend_review)
-        self.cancel_button.setText(tr("暂停复核" if self._job_name == "复核译文" else "暂停翻译"))
-        self.cancel_button.setEnabled(busy and self._job_name in WORK_JOBS and not self._worker.cancel.is_set())
+        active = busy and self._job_name in WORK_JOBS
+        if active:
+            self.resume_control.hide()
+        self.cancel_button.setVisible(active and self._job_name not in REVIEW_JOBS)
+        self.review_cancel_button.setVisible(active and self._job_name in REVIEW_JOBS)
+        for control in (self.cancel_button, self.review_cancel_button):
+            control.setEnabled(active and not self._worker.cancel.is_set())
         self.build_button.setEnabled(not busy and matches and self._translated > 0)
         self.install_button.setEnabled(not busy and matches and self._translated > 0)
         self.restore_button.setEnabled(not busy and matches and project.installed)

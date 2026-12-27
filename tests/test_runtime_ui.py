@@ -373,7 +373,7 @@ class RuntimeUITests(TestCase):
         self.assertFalse(self.window.translate_button.isEnabled())
         self.assertFalse(self.window.retranslate_all_button.isEnabled())
         self.assertFalse(self.window.batch_button.isEnabled())
-        self.assertFalse(self.window.batch_force_button.isEnabled())
+        self.assertFalse(self.window.review_button.isEnabled())
         self.assertFalse(self.window.resume_button.isEnabled())
 
     def test_scanned_and_translation_complete_degrade_on_runtime_db_error(self):

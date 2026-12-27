@@ -71,7 +71,9 @@ class BackendTests(unittest.TestCase):
         ]
 
         def scan(folder):
-            path = Path(folder) / "resources" / "app.asar"
+            path = Path(folder)
+            if path.is_dir():
+                path = path / "resources" / "app.asar"
             self.assertEqual(path.read_bytes(), self.original)
             return SimpleNamespace(path=path, fingerprint=backend._sha(path), version="test", entries=self.entries)
 
@@ -1007,6 +1009,21 @@ class BackendTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT 1 FROM batch_jobs").fetchone())
             self.assertEqual([row[0] for row in db.execute("SELECT id FROM pending")], ["b"])
         self.assertEqual(project.unfinished_ids, {"b"})
+
+    def test_batch_forget_nested_payload_respects_operation(self):
+        project = self.project()
+        with project._database() as db:
+            db.execute("INSERT INTO pending VALUES (?,?,?)", (*project._review_key, "a"))
+        project.unfinished_ids.add("a")
+        for kind in ("review", "translate"):
+            payload = json.dumps({"_operation": kind, "groups": {"c1": [{"id": "a"}]}})
+            with project._database() as db:
+                db.execute("INSERT INTO batch_jobs VALUES (?,?,?,?,?,?)",
+                           (*project._review_key, "addr", "Custom", "batch-1", payload))
+            project.batch_forget()
+            with project._database() as db:
+                self.assertEqual(bool(db.execute("SELECT 1 FROM pending WHERE id='a'").fetchone()), kind == "review")
+            self.assertEqual("a" in project.unfinished_ids, kind == "review")
 
     def test_batch_forget_tolerates_corrupt_payload(self):
         project = self.project()

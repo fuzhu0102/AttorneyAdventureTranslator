@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+from datetime import date
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
@@ -689,23 +690,42 @@ class Project:
         self.folder = Path(folder).resolve()
         self.target = target
         self.live = self.folder / "resources/app.asar"
-        if not self.live.is_file() or self.live.is_symlink():
+        if not _normal_directory(self.live.parent) or not _normal_file(self.live):
             raise ValueError("找不到游戏的 resources/app.asar，请选择游戏安装根目录。")
         _prepare_data()
         self.memory = memory_dir()
         code = hashlib.sha256(os.fsencode(str(self.folder).casefold())).hexdigest()[:20]
         self.store = self.memory / "originals" / code
-        self.record = self.store / "install.json"
+        self.record = self.live.with_name("AttorneyAdventureTranslator.install.json")
         self.current = _sha(self.live)
         self.installed = False
         source = self.folder
-        if self.record.is_file():
-            state = json.loads(self.record.read_text(encoding="utf-8"))
-            if self.current in state["patched"]:
-                self.installed = True
-                source = self.store / state["original"]
-                if not (source / "resources/app.asar").exists():
-                    raise ValueError("找不到原版包。请通过 Steam 验证游戏文件。")
+        # A scan never writes to the game folder. Older installations may
+        # still have both their record and archive in the translation library.
+        self._original_path = self.live
+        for record in (self.record, self.store / "install.json"):
+            if not os.path.lexists(record):
+                continue
+            if not _normal_file(record):
+                raise ValueError("原版文件校验失败。")
+            state = json.loads(record.read_text(encoding="utf-8-sig"))
+            if not isinstance(state, dict) or not isinstance(state.get("patched"), list):
+                raise ValueError("原版文件校验失败。")
+            if self.current not in state["patched"]:
+                continue
+            original = state.get("original")
+            if not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{64}", original):
+                raise ValueError("原版文件校验失败。")
+            source = self._backup_path(original)
+            if not os.path.lexists(source):
+                source = self.store / original / "resources/app.asar"
+            if not _normal_file(source):
+                raise ValueError("找不到原版包。请通过 Steam 验证游戏文件。")
+            if _sha(source) != original:
+                raise ValueError("原版文件校验失败。")
+            self._original_path = source
+            self.installed = True
+            break
         self.scan = game.scan(str(source))
         if self.scan.fingerprint != (state["original"] if self.installed else self.current):
             raise ValueError("读取期间游戏文件发生变化，请重新扫描。")
@@ -788,11 +808,18 @@ class Project:
             db.execute("""CREATE TABLE IF NOT EXISTS batch_jobs (
                 lang TEXT, version TEXT, address TEXT, provider TEXT, batch_id TEXT, payload TEXT,
                 PRIMARY KEY(lang,version))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS shared_baseline (
+                lang TEXT, id TEXT, source TEXT, translation TEXT, revision INTEGER,
+                PRIMARY KEY(lang,id))""")
             yield db
 
     def batch_pending(self):
         import batch_jobs
         return batch_jobs.pending(self)
+
+    def batch_operation(self):
+        import batch_jobs
+        return batch_jobs.operation(self)
 
     def batch_forget(self):
         ids = []
@@ -805,7 +832,8 @@ class Project:
                 except (ValueError, TypeError, RecursionError):
                     payload = None
                 if isinstance(payload, dict):
-                    for items in payload.values():
+                    groups = payload.get("groups", payload) if payload.get("_operation", "translate") == "translate" else {}
+                    for items in groups.values() if isinstance(groups, dict) else ():
                         if not isinstance(items, list):
                             continue
                         for item in items:
@@ -820,6 +848,10 @@ class Project:
     def batch_translate(self, config, force, cancel, progress):
         import batch_jobs
         return batch_jobs.run(self, config, force, cancel, progress)
+
+    def batch_review(self, config, cancel, progress):
+        import batch_jobs
+        return batch_jobs.run(self, config, False, cancel, progress, kind="review")
 
     @property
     def _review_key(self):
@@ -853,6 +885,11 @@ class Project:
                             skipped.append(key)
                         continue
                 accepted.append((entry, text, locked))
+                if only_empty:
+                    db.execute("""INSERT INTO shared_baseline VALUES (?,?,?,?,1)
+                        ON CONFLICT(lang,id) DO UPDATE SET source=excluded.source,
+                        translation=excluded.translation, revision=1""",
+                        (self.target, key, entry["source"], text))
             db.executemany("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
                            ((self.target, self.scan.fingerprint, x["id"]) for x, _, _ in accepted))
             if skipped and not only_empty:
@@ -876,31 +913,171 @@ class Project:
             raise ValueError("请导出到游戏和程序数据目录以外的位置。")
         return path
 
+    def memory_filename(self, today=None):
+        today = today or date.today()
+        def safe(value):
+            result = re.sub(r"[^A-Za-z0-9._-]", "_", str(value)).strip(". ")
+            return result or "unknown"
+        return f"{safe(self.target)}{safe(self.version)}({today:%y%m%d}).json"
+
     def export_memory(self, path):
         rows = [{k: entry[k] for k in ("id","source","context","translation","locked")}
                 for entry in self.entries if entry["translation"]]
-        _write_json(self._export_path(path), {"language":self.target, "entries":rows})
+        _write_json(self._export_path(path), {"language": self.target, "game_version": self.version,
+                                             "export_date": date.today().isoformat(), "entries": rows})
 
-    def import_memory(self, path):
+    def _read_import(self, path):
         with Path(path).open("rb") as stream:
-            data = stream.read(MAX_IMPORT_BYTES + 1)
-        if len(data) > MAX_IMPORT_BYTES:
+            raw = stream.read(MAX_IMPORT_BYTES + 1)
+        if len(raw) > MAX_IMPORT_BYTES:
             raise ValueError("译文包格式不正确。")
-        def unique_object(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError("译文包格式不正确。")
-                result[key] = value
-            return result
 
+        def unique(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj:
+                    raise ValueError("译文包格式不正确。")
+                obj[k] = v
+            return obj
         try:
-            raw = data.decode("utf-8-sig")
-            obj = json.loads(raw, object_pairs_hook=unique_object)
-        except (UnicodeDecodeError, RecursionError):
-            raise ValueError("译文包格式不正确。") from None
+            obj = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+        except (UnicodeError, ValueError, RecursionError) as error:
+            raise ValueError("译文包格式不正确。") from error
         if not isinstance(obj, dict):
             raise ValueError("译文包格式不正确。")
+        return raw, obj
+
+    def _shared_v2(self, raw, obj):
+        if obj.get("format") != "attorney-adventure-translations-v2":
+            return None
+        required = {"format", "language", "revision", "entries"}
+        if (set(obj) not in (required, required | {"game_version", "release_date"})
+                or obj["language"] != self.target or not isinstance(obj["entries"], list)
+                or not isinstance(obj["revision"], str)):
+            raise ValueError("译文包格式不正确。")
+        if "game_version" in obj:
+            if (not isinstance(obj["game_version"], str) or not obj["game_version"].strip()
+                    or re.search(r"[\x00-\x1f\ud800-\udfff]", obj["game_version"])
+                    or not isinstance(obj["release_date"], str)
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", obj["release_date"])):
+                raise ValueError("译文包格式不正确。")
+            try:
+                date.fromisoformat(obj["release_date"])
+            except ValueError as error:
+                raise ValueError("译文包格式不正确。") from error
+        match = re.fullmatch(re.escape(self.target) + r"-r([1-9][0-9]*)", obj["revision"])
+        if not match or len(match.group(1)) > 19 or int(match.group(1)) > 9223372036854775807:
+            raise ValueError("译文包格式不正确。")
+        seen = set()
+        for row in obj["entries"]:
+            if (not isinstance(row, dict) or set(row) not in ({"id", "translation"}, {"id", "translation", "previous_sha256"})
+                    or not isinstance(row["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", row["id"])
+                    or row["id"] in seen or not isinstance(row["translation"], str)
+                    or not row["translation"].strip() or "\0" in row["translation"]
+                    or ("previous_sha256" in row and (not isinstance(row["previous_sha256"], str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", row["previous_sha256"])) )):
+                raise ValueError("译文包格式不正确。")
+            try:
+                row["translation"].encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("译文包格式不正确。") from None
+            seen.add(row["id"])
+            if row["id"] in self.by_id:
+                _check(self.by_id[row["id"]], row["translation"])
+        return obj, int(match.group(1)), hashlib.sha256(raw).hexdigest()
+
+    def _shared_v2_rows(self, db, obj, revision):
+        rows = []
+        version_mismatch = "game_version" in obj and obj["game_version"] != self.version
+        current_rows = {r[0]: r[1:] for r in db.execute(
+            "SELECT id,source,translation,locked FROM memory WHERE lang=?", (self.target,))}
+        baselines = {r[0]: r[1:] for r in db.execute(
+            "SELECT id,source,translation,revision FROM shared_baseline WHERE lang=?", (self.target,))}
+        for row in obj["entries"]:
+            entry = self.by_id.get(row["id"])
+            if not entry:
+                continue
+            current = current_rows.get(row["id"])
+            baseline = baselines.get(row["id"])
+            old = current[1] if current else ""
+            inferred = False
+            if current and current[2]:
+                kind = "locked"
+            elif current and current[0] != entry["source"]:
+                kind = "conflict"
+            elif baseline and revision < baseline[2]:
+                kind = "conflict"
+            elif not old:
+                kind = "fill"
+            elif old == row["translation"]:
+                continue
+            elif version_mismatch:
+                kind = "conflict"
+            elif baseline:
+                kind = "update" if (baseline[0] == entry["source"] and baseline[1] == old
+                                     and revision > baseline[2]) else "conflict"
+            else:
+                inferred = (row.get("previous_sha256") == hashlib.sha256(old.encode("utf-8")).hexdigest())
+                kind = "update" if inferred else "conflict"
+            rows.append(dict(id=row["id"], source=entry["source"], old=old, new=row["translation"],
+                             kind=kind, inferred=inferred))
+        return rows
+
+    def preview_shared_update(self, path):
+        raw, obj = self._read_import(path)
+        pack = self._shared_v2(raw, obj)
+        if pack is None:
+            return None
+        obj, revision, digest = pack
+        with self._database() as db:
+            rows = self._shared_v2_rows(db, obj, revision)
+        result = {kind + "_count": sum(x["kind"] == kind for x in rows)
+                  for kind in ("fill", "update", "conflict", "locked")}
+        preview_digest = hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        result.update(examples=rows, package_sha256=digest, preview_sha256=preview_digest,
+                      game_version=obj.get("game_version"), release_date=obj.get("release_date"),
+                      revision=obj["revision"],
+                      version_mismatch=("game_version" in obj and obj["game_version"] != self.version))
+        return result
+
+    def import_memory(self, path, *, expected_package_sha256=None, allow_updates=False, expected_preview_sha256=None):
+        raw, obj = self._read_import(path)
+        pack = self._shared_v2(raw, obj)
+        if pack is None and expected_package_sha256 is not None:
+            raise ValueError("译文包已发生变化，请重新预览。")
+        if pack is not None:
+            obj, revision, digest = pack
+            if expected_package_sha256 is not None and expected_package_sha256 != digest:
+                raise ValueError("译文包已发生变化，请重新预览。")
+            accepted = []
+            with self._database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                rows = self._shared_v2_rows(db, obj, revision)
+                current_preview = hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                if allow_updates and (expected_package_sha256 != digest or expected_preview_sha256 != current_preview):
+                    raise ValueError("译文状态已发生变化，请重新预览。")
+                for row in rows:
+                    if row["kind"] != "fill" and not (row["kind"] == "update" and allow_updates and expected_package_sha256 == digest):
+                        continue
+                    entry = self.by_id[row["id"]]
+                    cursor = db.execute("""INSERT INTO memory VALUES (?,?,?,?,?,0)
+                        ON CONFLICT(lang,id) DO UPDATE SET translation=excluded.translation
+                        WHERE memory.source=excluded.source AND memory.locked=0 AND memory.translation=?""",
+                        (self.target, row["id"], entry["source"], entry["key"], row["new"], row["old"]))
+                    if not cursor.rowcount:
+                        continue
+                    db.execute("""INSERT INTO shared_baseline VALUES (?,?,?,?,?)
+                        ON CONFLICT(lang,id) DO UPDATE SET source=excluded.source,
+                        translation=excluded.translation, revision=excluded.revision""",
+                        (self.target, row["id"], entry["source"], row["new"], revision))
+                    db.execute("DELETE FROM pending WHERE lang=? AND version=? AND id=?",
+                               (self.target, self.scan.fingerprint, row["id"]))
+                    accepted.append(row)
+            for row in accepted:
+                self.by_id[row["id"]].update(translation=row["new"], locked=False)
+                self.unfinished_ids.discard(row["id"])
+            return len(accepted)
+
         if "format" in obj:
             if (set(obj) != {"format", "language", "entries"}
                     or obj["format"] != "attorney-adventure-translations-v1"
@@ -974,7 +1151,20 @@ class Project:
             config, cancel, progress, total=len(pending),
         )
 
-    def _queue_review(self):
+    def review_ready_count(self):
+        """Count the next review queue without altering review state."""
+        with self._database() as db:
+            states = {key: (baseline, status) for key, baseline, status in db.execute(
+                "SELECT id, baseline, status FROM reviews WHERE lang=? AND version=?", self._review_key)}
+            queued = {key for key, (_, status) in states.items() if status == "queued"}
+            current = {key: (source, text) for key, source, text in db.execute(
+                "SELECT id, source, translation FROM memory WHERE lang=? AND locked=0 AND translation<>''", (self.target,))}
+            return sum(1 for entry in self.entries
+                if entry['id'] in current and current[entry['id']][0] == entry['source']
+                and (not queued or entry['id'] in queued)
+                and (bool(queued) or states.get(entry['id']) != (current[entry['id']][1], 'suggested')))
+
+    def _queue_review(self, only_ids=None):
         with self._database() as db:
             db.execute("BEGIN IMMEDIATE")
             states = {key: (baseline, status) for key, baseline, status in db.execute(
@@ -989,12 +1179,15 @@ class Project:
             for entry in self.entries:
                 key = entry["id"]
                 source, text = current.get(key, ("", ""))
+                if only_ids is not None and key not in only_ids:
+                    continue
                 if not text or source != entry["source"] or (queued and key not in queued):
                     continue
                 if not queued and states.get(key) == (text, "suggested"):
                     continue
                 pending.append(dict(entry, translation=text))
-            db.execute("DELETE FROM reviews WHERE lang=? AND version=? AND status='queued'", self._review_key)
+            if only_ids is None:
+                db.execute("DELETE FROM reviews WHERE lang=? AND version=? AND status='queued'", self._review_key)
             db.executemany("""INSERT INTO reviews (lang,version,id,baseline,status)
                 VALUES (?,?,?,?,'queued') ON CONFLICT(lang,version,id) DO UPDATE SET
                 baseline=excluded.baseline,status='queued',proposed='',reason='',context_count=0""",
@@ -1095,6 +1288,9 @@ class Project:
 
     def _render(self, path):
         self._check_live()
+        if self._original_path != self.live and (
+                not _normal_file(self._original_path) or _sha(self._original_path) != self.scan.fingerprint):
+            raise ValueError("原版文件校验失败。")
         translations = {x["id"]: x["translation"] for x in self.entries if x["translation"]}
         if not translations:
             raise ValueError("还没有可应用的译文。请先翻译或导入译文。")
@@ -1116,8 +1312,33 @@ class Project:
         return count
 
     def _check_live(self):
-        if _sha(self.live) != self.current:
+        if (not _normal_directory(self.live.parent) or not _normal_file(self.live)
+                or _sha(self.live) != self.current):
             raise ValueError("游戏已更新或被其他程序修改，请重新扫描。")
+
+    def _backup_path(self, original):
+        return self.live.with_name(f"app.asar.{original}.bak")
+
+    def _ensure_backup(self):
+        original = self.scan.fingerprint
+        archive = self._backup_path(original)
+        if not os.path.lexists(archive):
+            source = self._original_path
+            if not _normal_file(source):
+                raise ValueError("找不到原版包。请通过 Steam 验证游戏文件。")
+            with _temporary(self.live.parent) as tmp:
+                shutil.copyfile(source, tmp)
+                if _sha(tmp) != original:
+                    raise ValueError("原版文件已变化，请重新扫描。")
+                # Windows rename only publishes a complete copy and never
+                # replaces a competing installer's existing backup.
+                try:
+                    os.rename(tmp, archive)
+                except FileExistsError:
+                    pass
+        if not _normal_file(archive) or _sha(archive) != original:
+            raise ValueError("原版文件校验失败。")
+        return archive
 
     @contextmanager
     def _deploy(self):
@@ -1134,25 +1355,19 @@ class Project:
             count = self._render(tmp)
             patched = _sha(tmp)
             original = self.scan.fingerprint
-            archive = self.store / original / "resources/app.asar"
-            if not self.installed:
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                with _temporary(archive.parent) as copy:
-                    shutil.copyfile(self.live, copy)
-                    if _sha(copy) != original:
-                        raise ValueError("原版文件已变化，请重新扫描。")
-                    os.replace(copy, archive)
-            if _sha(archive) != original:
-                raise ValueError("原版文件校验失败。")
-            source_scan = self.scan if self.installed else game.scan(str(archive.parent.parent))
+            archive = self._ensure_backup()
+            source_scan = self.scan if self._original_path == archive else game.scan(str(archive))
             if source_scan.fingerprint != original:
                 raise ValueError("原版文件已变化，请重新扫描。")
             with self._deploy():
+                if os.path.lexists(self.record) and not _normal_file(self.record):
+                    raise ValueError("原版文件校验失败。")
                 versions = [patched, self.current] if self.installed else [patched]
                 _write_json(self.record, {"original": original, "patched": versions})
                 self._check_live()
                 os.replace(tmp, self.live)
                 self.current, self.installed, self.scan = patched, True, source_scan
+                self._original_path = archive
         return count
 
     @_logged_operation('restore')
@@ -1161,7 +1376,9 @@ class Project:
             raise ValueError("本次扫描未检测到本工具安装的汉化。")
         self._check_live()
         with _temporary(self.live.parent) as tmp:
-            shutil.copyfile(self.store / self.scan.fingerprint / "resources/app.asar", tmp)
+            if not _normal_file(self._original_path):
+                raise ValueError("原版文件校验失败。")
+            shutil.copyfile(self._original_path, tmp)
             if _sha(tmp) != self.scan.fingerprint:
                 raise ValueError("原版文件校验失败。")
             with self._deploy():
